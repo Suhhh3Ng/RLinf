@@ -1,0 +1,13 @@
+defaults:
+  - eval_qwen3.5-2b
+  - _self_
+
+data:
+  dataset_name: DAPO-17K
+  val_data_paths:
+    - /path/to/DAPO-17K.jsonl
+  prompt_key: prompt
+  answer_key: reward_model # ground_truth contains the reference integer.
+  prompt_suffix: "" # The shared DAPO prompt supplies the final-answer format.
+  data_size: 200
+  val_rollout_batch_size: 100
