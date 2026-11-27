@@ -23,6 +23,7 @@ coroutines over fake channels. No Ray or sglang is launched.
 import asyncio
 import os
 import tempfile
+import threading
 from types import SimpleNamespace
 from unittest import mock
 
@@ -54,6 +55,7 @@ def _cfg(
     algorithm = {
         "group_size": 2,
         "max_num_gen_batches": 1,
+        "sampling_params": {"temperature": 1.0},
     }
     if reject_equal_reward:
         algorithm["down_sampling"] = {
@@ -241,13 +243,33 @@ def _make_worker(
     worker._resident_task = None
     worker._data_iter = None
     worker._rollout_channel = None
-    worker._pending_fetch = None
+    worker._dataloader_lock = asyncio.Lock()
     return worker
 
 
 def _task_state(buffer: RolloutBuffer, task_name=None) -> dict:
     """The buffer's per-task state for `task_name` (None = no task)."""
     return buffer._task(task_name)
+
+
+def test_async_epoch_counts_prompt_groups():
+    from rlinf.runners.async_agent_runner import AsyncAgentRunner
+
+    cfg = _cfg(rollout_batch_size=2)
+    cfg.runner.max_epochs = 1
+    cfg.runner.max_steps = -1
+    cfg.algorithm.max_num_gen_batches = 3
+    cfg.data.val_rollout_batch_size = None
+    dataset = _ToyDataset(8)
+    runner = AsyncAgentRunner.__new__(AsyncAgentRunner)
+    runner.cfg = cfg
+    runner._build_dataloader(dataset, None)
+    runner._set_max_steps()
+    buffer = RolloutBuffer(cfg, dataset)
+    assert runner.max_steps == 4
+    assert [
+        idx for batch in buffer.dataloader for idx in batch["idx"].tolist()
+    ] == list(range(8))
 
 
 class TestAdmissionByCapacity:
@@ -490,6 +512,26 @@ class TestPerTaskState:
 
 
 class TestRelease:
+    def test_async_opd_fifo_and_capacity_until_publication(self):
+        cfg = _cfg(rollout_batch_size=2, max_inflight_groups=3, max_buffered_groups=3)
+        cfg.runner.execution_mode = "separate_async"
+        cfg.distillation = {
+            "enabled": True,
+            "teacher_models": {"x": {"model_path": "x"}},
+        }
+        buffer = RolloutBuffer(cfg, _ToyDataset(8))
+        buffer.set_loaded_versions({0: 4})
+        groups = [buffer.issue_group(i, "math")[0] for i in range(3)]
+        for i in reversed(groups):
+            result = _result(group_id=i, earliest_version=3, task_name="math")
+            buffer.record_result(result, result.group_metadata())
+        assert [res.group_id for _, res in buffer.release_groups()] == [2, 1]
+        assert buffer._admission_block_reason() == "buffer_full"
+        buffer.set_loaded_versions({0: 4})
+        assert buffer._admission_block_reason() == "buffer_full"
+        buffer.set_loaded_versions({0: 5})
+        assert buffer._admission_block_reason() is None
+
     """Release of buffered groups."""
 
     def test_release_takes_the_oldest_groups_in_order(self):
@@ -674,12 +716,15 @@ class TestCheckpoint:
     """Dataloader checkpoint round-trip of the buffer."""
 
     @staticmethod
-    def _make_worker(cfg):
+    def _make_worker(cfg, dataset=None):
         worker = RolloutBufferWorker.__new__(RolloutBufferWorker)
-        worker.buffer = RolloutBuffer(cfg, _ToyDataset(8))
+        worker._data_iter = None
+        worker.buffer = RolloutBuffer(
+            cfg, _ToyDataset(8) if dataset is None else dataset
+        )
         worker.log_warning = mock.MagicMock()
         worker.log_info = mock.MagicMock()
-        worker._pending_fetch = None
+        worker._dataloader_lock = asyncio.Lock()
         return worker
 
     def test_save_then_load_resumes_the_iteration_position(self):
@@ -695,6 +740,67 @@ class TestCheckpoint:
             asyncio.run(reloaded.load_checkpoint(tmp_dir, start_step=1))
             second = next(iter(reloaded.buffer.dataloader))["idx"].tolist()
             assert second[0] == first[0] + 4
+
+    @pytest.mark.parametrize("num_workers", [0, 2])
+    def test_mid_epoch_shuffle_resume(self, tmp_path, num_workers):
+        cfg = _cfg(rollout_batch_size=2, shuffle=True)
+        cfg.data.num_workers = num_workers
+
+        async def run():
+            original = self._make_worker(cfg)
+            await original.save_checkpoint(tmp_path)
+            batches = len(original.buffer.dataloader)
+            for _ in range(batches + 1):
+                await original._next_batch()
+            await original.save_checkpoint(tmp_path)
+            restored = self._make_worker(cfg)
+            await restored.load_checkpoint(tmp_path, start_step=batches + 1)
+            for _ in range(batches * 2 - 1):
+                expected = await original._next_batch()
+                actual = await restored._next_batch()
+                assert actual["idx"].tolist() == expected["idx"].tolist()
+
+        asyncio.run(run())
+
+    def test_save_during_epoch_rollover(self, tmp_path):
+        cfg = _cfg(rollout_batch_size=2, shuffle=True)
+
+        async def run():
+            loop = asyncio.get_running_loop()
+            reading = asyncio.Event()
+            resume_read = threading.Event()
+
+            class PausedDataset(_ToyDataset):
+                def __getitem__(self, idx):
+                    if pause:
+                        loop.call_soon_threadsafe(reading.set)
+                        assert resume_read.wait(timeout=10)
+                    return super().__getitem__(idx)
+
+            pause = False
+            worker = self._make_worker(cfg, PausedDataset(8))
+            for _ in range(len(worker.buffer.dataloader)):
+                await worker._next_batch()
+
+            pause = True
+            fetch = asyncio.create_task(worker._next_batch())
+            saving = asyncio.create_task(worker.save_checkpoint(tmp_path))
+            try:
+                await asyncio.wait_for(reading.wait(), timeout=10)
+                assert not saving.done()
+            finally:
+                resume_read.set()
+                await asyncio.gather(fetch, saving)
+
+            assert "fetched 10 samples" in worker.log_info.call_args.args[0]
+            restored = self._make_worker(cfg)
+            await restored.load_checkpoint(tmp_path, start_step=4)
+            for _ in range(len(worker.buffer.dataloader)):
+                expected = await worker._next_batch()
+                actual = await restored._next_batch()
+                assert actual["idx"].tolist() == expected["idx"].tolist()
+
+        asyncio.run(run())
 
     def test_data_pt_is_written_atomically(self):
         """save_checkpoint leaves no .tmp file behind."""
@@ -1475,6 +1581,47 @@ class TestIssuedRequestTaskName:
                 )
                 assert request.task_names == ["searchr1"]
                 assert request.group_ids == [0]
+            finally:
+                await worker.stop()
+                await asyncio.wait_for(resident, timeout=5)
+
+        asyncio.run(run())
+
+    def test_async_opd_routes_every_trajectory_in_a_prompt_group(self):
+        class RoutedDataset(_ToyDataset):
+            def __getitem__(self, idx):
+                item = super().__getitem__(idx)
+                item.meta = {"subject": ("math", "code")[idx % 2]}
+                return item
+
+        async def run():
+            cfg = _cfg(
+                rollout_batch_size=2, max_inflight_groups=2, max_buffered_groups=2
+            )
+            cfg.runner.execution_mode = "separate_async"
+            cfg.algorithm.group_size = 2
+            cfg.distillation = {
+                "enabled": True,
+                "teacher_key": "subject",
+                "teacher_models": {
+                    key: {"model_path": key} for key in ("math", "code")
+                },
+            }
+            with mock.patch.object(Worker, "__init__", return_value=None):
+                worker = RolloutBufferWorker(cfg, RoutedDataset())
+            requests = _QueueChannel()
+            resident = asyncio.create_task(
+                worker.run_continuously(_QueueChannel(), requests, _QueueChannel())
+            )
+            try:
+                for key in ("math", "code"):
+                    request = await asyncio.wait_for(requests._queue.get(), timeout=5)
+                    contexts = request.sample_contexts[0]
+                    assert len({ctx.sample_id for ctx in contexts}) == 2
+                    assert {ctx.teacher_key for ctx in contexts} == {key}
+                    assert {int(ctx.group_id, 16) for ctx in contexts} == set(
+                        request.group_ids
+                    )
             finally:
                 await worker.stop()
                 await asyncio.wait_for(resident, timeout=5)

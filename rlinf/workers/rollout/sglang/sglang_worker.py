@@ -72,7 +72,7 @@ class SGLangWorker(Worker):
         # 'cpu': save weight from cpu and reload weight from cpu
         # None: no need to reload, only used in eval
         self.weight_reload = weight_reload
-        collect_student_topk = config_rollout is None
+        collect_student_support = config_rollout is None and weight_reload == "sync"
         if config_rollout is None:
             config_rollout = self._cfg.rollout
         self._cfg_rollout = config_rollout
@@ -90,8 +90,7 @@ class SGLangWorker(Worker):
         # Pause mode of the current pause, None when not paused. Remembered
         # so continue_generation knows what to resume.
         self._pause_mode: Optional[str] = None
-        # Drain gate for rollout_serverless: closed (cleared) while paused,
-        # so no new generate task is dispatched. Open (set) otherwise.
+        # New calls may enter the engine once the weight sync has resumed it.
         self._dispatch_gate: asyncio.Event = asyncio.Event()
         self._dispatch_gate.set()
         # In-flight generate_and_send tasks of rollout_serverless.
@@ -108,11 +107,13 @@ class SGLangWorker(Worker):
             trust_remote_code=self._cfg_rollout.model.trust_remote_code,
         )
         self._return_logprobs = self._cfg_rollout.return_logprobs
-        from rlinf.workers.teacher.scoring import rollout_topk_count
+        from rlinf.algorithms.distillation.config import build_distillation_plan
 
-        self._student_topk_count = (
-            rollout_topk_count(self._cfg) if collect_student_topk else 0
-        )
+        plan = build_distillation_plan(self._cfg) if collect_student_support else None
+        self._student_topk_count = plan.topk if plan and plan.need_rollout_topk else 0
+        self._mc_k = plan.mc_k if plan else 1
+        self._distillation_pg = plan is not None and plan.use_policy_gradient
+        self._return_logprobs = self._return_logprobs or self._mc_k > 1
         self._sampling_params = SGLangWorker.get_default_sampling_params(
             self._cfg, config_rollout
         )
@@ -187,7 +188,7 @@ class SGLangWorker(Worker):
         else:
             sampling_params = {
                 "temperature": cfg_sampling_params.temperature,
-                "top_k": cfg_sampling_params.top_k,
+                "top_k": cfg_sampling_params.top_k or -1,
                 "top_p": cfg_sampling_params.top_p,
                 "repetition_penalty": cfg_sampling_params.repetition_penalty,
                 "max_new_tokens": cfg_sampling_params.max_new_tokens,
@@ -590,15 +591,14 @@ class SGLangWorker(Worker):
         """
         if not self._is_model_instance_entry:
             return
+        if mode not in ("in_place", "retract", "drain"):
+            raise ValueError(f"Unsupported pause mode: {mode!r}")
+        self._dispatch_gate.clear()
         self._pause_mode = mode
         if mode in ("in_place", "retract"):
             await self._backend.pause_generation(mode)
-        elif mode == "drain":
-            self._dispatch_gate.clear()
-            if self._inflight_generates:
-                await asyncio.wait(self._inflight_generates)
-        else:
-            raise ValueError(f"Unsupported pause mode: {mode!r}")
+        elif self._inflight_generates:
+            await asyncio.wait(self._inflight_generates)
 
     async def continue_generation(self):
         """Resume generation after a pause (see `pause_generation`)."""
@@ -607,14 +607,13 @@ class SGLangWorker(Worker):
         mode = self._pause_mode
         if mode in ("in_place", "retract"):
             await self._backend.continue_generation()
-        elif mode == "drain":
-            self._dispatch_gate.set()
-        else:
+        elif mode != "drain":
             raise RuntimeError(
                 f"continue_generation called without a preceding pause "
                 f"(current pause mode: {mode!r})"
             )
         self._pause_mode = None
+        self._dispatch_gate.set()
 
     async def check_running_state(self):
         if not self._is_model_instance_entry:
@@ -724,11 +723,17 @@ class SGLangWorker(Worker):
                         if scorer.plan.need_rollout_topk
                         else None
                     )
+                    mc = {}
+                    if scorer.plan.mc_k > 1:
+                        from rlinf.workers.teacher.scoring import read_mc_samples
+
+                        mc["mc_samples"] = read_mc_samples(output, scorer.plan.mc_k)
                     return index, await scorer.score_sequence(
                         list(seq_group_info.input_ids),
                         ids,
                         str(seq_group_info.id),
                         selected,
+                        **mc,
                         context=seq_group_info.sample_contexts[index]
                         if seq_group_info.sample_contexts
                         else None,
@@ -870,6 +875,15 @@ class SGLangWorker(Worker):
         # channel key so the requesting agent loop raises instead of
         # waiting forever.
         try:
+            if sampling_params and self._distillation_pg:
+                from rlinf.algorithms.distillation.config import validate_pg_sampling
+
+                validate_pg_sampling(final_sampling_params)
+                if final_sampling_params.get("top_k") == 0:
+                    final_sampling_params["top_k"] = -1
+            # A task admitted just before a native pause may first run after the gate closed.
+            while self._pause_mode in ("in_place", "retract"):
+                await self._dispatch_gate.wait()
             version_start = self._weight_version
             result = await self._backend.async_generate(
                 input_ids=prompt_ids,
@@ -897,6 +911,10 @@ class SGLangWorker(Worker):
                     len(result["output_ids"]),
                     build_distillation_plan(self._cfg).topk,
                 )
+            if self._mc_k > 1:
+                from rlinf.workers.teacher.scoring import read_mc_samples
+
+                result_dict["mc_samples"] = read_mc_samples(result, self._mc_k)
             if self._return_logprobs:
                 result_dict["logprobs"] = [
                     item[0] for item in result["meta_info"]["output_token_logprobs"]
@@ -928,9 +946,7 @@ class SGLangWorker(Worker):
             return
         while True:
             rollout_request = await input_channel.get(async_op=True).async_wait()
-            # Drain gate: while paused in "drain" mode, hold the request here
-            # instead of dispatching it; the sync happens without the engine
-            # having in-flight requests.
+            # Hold at most one queued request here while the engine is paused.
             await self._dispatch_gate.wait()
             task = asyncio.create_task(
                 self.generate_and_send(

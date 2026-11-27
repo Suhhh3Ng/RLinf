@@ -15,6 +15,8 @@
 import asyncio
 import os
 import time
+from collections.abc import Iterator
+from itertools import islice
 from typing import Any, Optional
 
 import torch
@@ -23,6 +25,7 @@ from omegaconf.dictconfig import DictConfig
 from torch.utils.data import Dataset, RandomSampler, SequentialSampler
 from torchdata.stateful_dataloader import StatefulDataLoader
 
+from rlinf.algorithms.distillation.config import build_distillation_plan
 from rlinf.data.schema.reasoning_requests import build_rollout_requests_from_batch
 from rlinf.data.schema.reasoning_results import (
     DiscardedGroup,
@@ -33,6 +36,18 @@ from rlinf.scheduler import Channel, Worker
 from rlinf.utils.down_sampling import rewards_all_equal
 from rlinf.utils.runner_utils import local_mkdir_safe
 from rlinf.workers.rollout.session_server.payload import payload_channel_for
+
+
+class _RolloutRandomSampler(RandomSampler):
+    def __init__(self, dataset: Dataset, seed: int):
+        generator = torch.Generator().manual_seed(seed)
+        super().__init__(dataset, generator=generator)
+        self.epoch_start_rng_state = generator.get_state()
+
+    def __iter__(self) -> Iterator[int]:
+        # Prefetch can start the permutation during either iter(loader) or state_dict().
+        self.epoch_start_rng_state = self.generator.get_state()
+        yield from super().__iter__()
 
 
 class RolloutBuffer:
@@ -61,6 +76,9 @@ class RolloutBuffer:
     """
 
     def __init__(self, cfg: DictConfig, train_dataset: Dataset):
+        self.distillation_plan = build_distillation_plan(cfg)
+        self.ready_order: dict[int, str] = {}
+        self.training_groups = 0
         self.rollout_batch_size = cfg.data.rollout_batch_size
         self.max_inflight_groups = cfg.rollout_buffer.max_inflight_groups
         self.max_buffered_groups = cfg.rollout_buffer.max_buffered_groups
@@ -145,23 +163,18 @@ class RolloutBuffer:
     def _build_dataloader(self, cfg: DictConfig, train_dataset: Dataset):
         """Create the dataloader behind the buffer.
 
-        Mirrors `ReasoningRunner._build_dataloader` (same sampler, seed,
-        batch size and collate) so the checkpoint states stay
-        interchangeable with the synchronous runner's.
+        One loader batch contains one update's worth of prompt groups.
         """
         from rlinf.data.datasets.reasoning import collate_fn
 
         if cfg.data.shuffle:
-            generator = torch.Generator()
-            generator.manual_seed(cfg.data.get("seed", 1))
-            sampler = RandomSampler(data_source=train_dataset, generator=generator)
+            sampler = _RolloutRandomSampler(train_dataset, cfg.data.get("seed", 1))
         else:
             sampler = SequentialSampler(data_source=train_dataset)
 
         self.dataloader = StatefulDataLoader(
             dataset=train_dataset,
-            batch_size=cfg.data.rollout_batch_size
-            * cfg.algorithm.get("max_num_gen_batches", 1),
+            batch_size=self.rollout_batch_size,
             num_workers=cfg.data.num_workers,
             drop_last=True,
             collate_fn=collate_fn,
@@ -175,6 +188,9 @@ class RolloutBuffer:
         Used by release-time staleness checks and the loaded-version
         metrics; admission does not depend on the loaded versions.
         """
+        if self.training_groups and min(versions.values()) > self._min_loaded_version():
+            self.training_groups = 0
+            self._admission_event.set()
         self.loaded_versions = dict(versions)
 
     def _min_loaded_version(self) -> int:
@@ -215,7 +231,7 @@ class RolloutBuffer:
         """
         if self.inflight_groups() >= self._inflight_group_limit():
             return "inflight_limit"
-        if self.inflight_groups() + self._buffered_groups() >= (
+        if self.training_groups + self.inflight_groups() + self._buffered_groups() >= (
             self.max_buffered_groups
         ):
             return "buffer_full"
@@ -244,7 +260,7 @@ class RolloutBuffer:
             )
 
     def issue_group(
-        self, sample_idx: int, task_name: Optional[str]
+        self, sample_idx: int, task_name: Optional[str], group_id: Optional[int] = None
     ) -> tuple[int, Optional[int]]:
         """Reserve the next group id and its issue-time loaded version.
 
@@ -252,8 +268,9 @@ class RolloutBuffer:
         the prompt onto the dataloader channel: the slot is taken even
         while the prompt is still queued.
         """
-        group_id = self.next_group_id
-        self.next_group_id += 1
+        if group_id is None:
+            group_id = self.next_group_id
+            self.next_group_id += 1
         task = self._task(task_name)
         task["num_issued_groups"] += 1
         self.group_tasks[group_id] = task_name
@@ -289,6 +306,8 @@ class RolloutBuffer:
             ) from None
         task = self._task(task_name)
         task["buffer"][group_id] = (metadata, result)
+        if self.distillation_plan.separate_async:
+            self.ready_order[group_id] = task_name
         task["num_finished_groups"] += 1
         self._admission_event.set()
         return group_id
@@ -324,6 +343,7 @@ class RolloutBuffer:
         task = self._task(task_name)
         if already_buffered:
             task["buffer"].pop(group_id, None)
+            self.ready_order.pop(group_id, None)
         else:
             task["num_finished_groups"] += 1
         num_dropped = task["num_dropped_groups"]
@@ -381,11 +401,22 @@ class RolloutBuffer:
         Also clears the drops-since-release window of every task: the
         caller counts drops between consecutive releases.
         """
-        buffered = sorted(
-            (group_id, task_name)
-            for task_name, task in self.tasks.items()
-            for group_id in task["buffer"]
-        )[: self.rollout_batch_size]
+        if self.distillation_plan.separate_async:
+            if self.training_groups:
+                raise RuntimeError(
+                    "Async OPD must finish the previous update before releasing another batch"
+                )
+            buffered = list(islice(self.ready_order.items(), self.rollout_batch_size))
+            for group_id, _ in buffered:
+                del self.ready_order[group_id]
+            # AsyncOPD holds admission permits through training and weight publication.
+            self.training_groups = len(buffered)
+        else:
+            buffered = sorted(
+                (group_id, task_name)
+                for task_name, task in self.tasks.items()
+                for group_id in task["buffer"]
+            )[: self.rollout_batch_size]
         entries = []
         issue_versions = []
         for group_id, task_name in buffered:
@@ -496,6 +527,7 @@ class RolloutBufferWorker(Worker):
         # run_continuously; payloads are released through these.
         self._payload_channels: list[Channel] = []
         self._pending_fetch: Optional[asyncio.Future] = None
+        self._dataloader_lock = asyncio.Lock()
 
     async def run_continuously(
         self,
@@ -529,52 +561,29 @@ class RolloutBufferWorker(Worker):
             # stop(): in-flight prompts are dropped, the run is ending.
             return
         finally:
-            self._resident_task = None
             for task in (admission, receive):
                 task.cancel()
             await asyncio.gather(admission, receive, return_exceptions=True)
+            async with self._dataloader_lock:
+                self._resident_task = None
 
     async def _next_batch(self) -> Any:
-        """Pull the next dataloader batch without blocking the event loop.
-
-        A cold `next()` can block on disk even with prefetching workers;
-        blocking the loop would stall receive and the RPCs sharing it.
-        Restarts the dataloader at the end of an epoch.
-        """
-        if self._data_iter is None:
-            self._data_iter = iter(self.buffer.dataloader)
-
-        def _next():
-            return next(self._data_iter, None)
-
-        batch = await self._run_fetch(_next)
-        if batch is None:
-            self._data_iter = iter(self.buffer.dataloader)
-            batch = await self._run_fetch(_next)
-        return batch
-
-    async def _run_fetch(self, fetch) -> Any:
-        """Run one dataloader access in the executor and record the future.
-
-        `save_checkpoint` awaits the recorded future first: a
-        `state_dict()` taken while a `next()` is still running in the
-        thread pool would race with it (StatefulDataLoader is not
-        thread-safe).
-        """
-        loop = asyncio.get_running_loop()
-        future = loop.run_in_executor(None, fetch)
-        self._pending_fetch = future
-        try:
-            return await future
-        finally:
-            if self._pending_fetch is future:
-                self._pending_fetch = None
+        """Advance the loader and its fetched count together, including at epoch end."""
+        async with self._dataloader_lock:
+            if self._data_iter is None:
+                self._data_iter = iter(self.buffer.dataloader)
+            batch = await asyncio.to_thread(next, self._data_iter, None)
+            if batch is None:
+                self._data_iter = iter(self.buffer.dataloader)
+                batch = await asyncio.to_thread(next, self._data_iter, None)
+            self.buffer.num_samples_fetched += len(batch["idx"])
+            return batch
 
     async def _run_admission(self, dataloader_channel: Channel):
         while True:
-            batch = await self._next_batch()
+            # Cancelling admission leaves the reader holding the lock until its I/O ends.
+            batch = await asyncio.shield(self._next_batch())
             sample_indices = batch["idx"].tolist()
-            self.buffer.num_samples_fetched += len(sample_indices)
             # One request carries one group (one prompt): the agent loop
             # starts one task per request and groups complete
             # independently, so a finished group can be buffered as soon
@@ -584,11 +593,21 @@ class RolloutBufferWorker(Worker):
                     batch,
                     group_size=self.cfg.algorithm.group_size,
                     split_size=len(batch["prompt"]),
+                    teacher_keys=self.buffer.distillation_plan.teacher_keys,
+                    route_field=OmegaConf.select(
+                        self.cfg, "distillation.teacher_key", default="data_source"
+                    ),
                 ),
                 sample_indices,
             ):
                 await self.buffer.wait_for_admission_slot()
-                group_id, _ = self.buffer.issue_group(sample_idx, self.task_name)
+                # Use the same prompt-group identity for admission, Teacher scoring and release.
+                contexts = request.sample_contexts
+                group_id, _ = self.buffer.issue_group(
+                    sample_idx,
+                    self.task_name,
+                    int(contexts[0][0].group_id, 16) if contexts else None,
+                )
                 request.group_ids = [group_id]
                 request.task_names = [self.task_name]
                 await dataloader_channel.put(request, async_op=True).async_wait()
@@ -616,7 +635,28 @@ class RolloutBufferWorker(Worker):
                 metadata = result
                 result = None
             else:
+                if (
+                    self.buffer.distillation_plan.enabled
+                    and result.num_sequence
+                    and (
+                        result.teacher_targets is None
+                        or len(result.teacher_targets) != result.num_sequence
+                        or any(target is None for target in result.teacher_targets)
+                    )
+                ):
+                    raise ValueError(
+                        "Async OPD requires a scored Teacher target for every retained turn"
+                    )
                 metadata = result.group_metadata()
+                if (
+                    self.buffer.distillation_plan.separate_async
+                    and result.num_sequence
+                    and self.max_actor_accept_staleness is not None
+                    and metadata.earliest_version is None
+                ):
+                    raise ValueError(
+                        "Async OPD age filtering requires the sampling version of every group"
+                    )
             if self.reject_equal_reward and rewards_all_equal(metadata.rewards):
                 await self._release_payload(metadata)
                 self.buffer.drop_group(
@@ -733,11 +773,18 @@ class RolloutBufferWorker(Worker):
     async def get_metrics(self) -> dict:
         return self.buffer.get_step_metrics()
 
-    async def save_checkpoint(self, path: str):
+    async def save_checkpoint(
+        self, path: str, distillation_manifest: Optional[dict] = None
+    ):
         """Write the dataloader state to `path/data.pt` atomically."""
-        if self._pending_fetch is not None:
-            await self._pending_fetch
-        state_dict = self.buffer.dataloader.state_dict()
+        async with self._dataloader_lock:
+            state_dict = self.buffer.dataloader.state_dict()
+            fetched = self.buffer.num_samples_fetched
+            sampler = self.buffer.dataloader.sampler
+            if isinstance(sampler, _RolloutRandomSampler):
+                state_dict["epoch_start_rng_state"] = sampler.epoch_start_rng_state
+        if distillation_manifest is not None:
+            state_dict["distillation_manifest"] = distillation_manifest
         dropped = sum(
             sum(task["num_dropped_groups"].values())
             for task in self.buffer.tasks.values()
@@ -751,10 +798,10 @@ class RolloutBufferWorker(Worker):
         # released groups is skipped (in flight, buffered, or fetched
         # but not yet issued). Dropped groups are subtracted: their
         # prompts are never re-issued, resume or not.
-        skipped = self.buffer.num_samples_fetched - released - dropped
+        skipped = fetched - released - dropped
         self.log_info(
             f"RolloutBuffer checkpoint: fetched "
-            f"{self.buffer.num_samples_fetched} samples, {released} "
+            f"{fetched} samples, {released} "
             f"groups released to training, {dropped} dropped; a resume "
             f"will skip {skipped} prompts that were issued ahead of the "
             f"resume point."
@@ -786,7 +833,21 @@ class RolloutBufferWorker(Worker):
             )
             return
         state_dict = torch.load(local_path, weights_only=False)
-        self.buffer.dataloader.load_state_dict(state_dict)
+        state_dict.pop("distillation_manifest", None)
+        rng_state = state_dict.pop("epoch_start_rng_state", None)
+        async with self._dataloader_lock:
+            sampler = self.buffer.dataloader.sampler
+            if isinstance(sampler, _RolloutRandomSampler):
+                if rng_state is None:
+                    self.log_warning(
+                        "This checkpoint has no shuffle RNG state. Resuming from the "
+                        "configured seed may change sample order after the first epoch."
+                    )
+                else:
+                    sampler.generator.set_state(rng_state)
+                    sampler.epoch_start_rng_state = rng_state
+            self.buffer.dataloader.load_state_dict(state_dict)
+            self._data_iter = None
 
     async def stop(self):
         """Cancel the resident coroutines; in-flight prompts are dropped."""

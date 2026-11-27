@@ -912,8 +912,11 @@ class TestSearchr1DisaggregatedValidation:
 
         placement = MagicMock()
         placement.is_collocated = False
-        with mock.patch.object(
-            cfg_mod, "ModelParallelComponentPlacement", return_value=placement
+        with (
+            mock.patch.object(cfg_mod, "Cluster"),
+            mock.patch.object(
+                cfg_mod, "ModelParallelComponentPlacement", return_value=placement
+            ),
         ):
             cfg_mod.validate_searchr1_cfg(self._make_cfg("megatron"))
 
@@ -922,8 +925,11 @@ class TestSearchr1DisaggregatedValidation:
 
         placement = MagicMock()
         placement.is_collocated = False
-        with mock.patch.object(
-            cfg_mod, "ModelParallelComponentPlacement", return_value=placement
+        with (
+            mock.patch.object(cfg_mod, "Cluster"),
+            mock.patch.object(
+                cfg_mod, "ModelParallelComponentPlacement", return_value=placement
+            ),
         ):
             with pytest.raises(ValueError, match="collocated"):
                 cfg_mod.validate_searchr1_cfg(self._make_cfg("fsdp"))
@@ -948,6 +954,7 @@ class TestSearchr1AsyncPauseModeDefaults:
                 },
                 "actor": {
                     "training_backend": "megatron",
+                    "model": {},
                     "enable_dp_load_balance": True,
                 },
                 "agentloop": {
@@ -984,9 +991,12 @@ class TestSearchr1AsyncPauseModeDefaults:
         placement.is_collocated = False
         placement.is_disaggregated = True
         placement.rollout_num_model_instances = 1
-        placement.actor_dp_size = 4
-        with mock.patch.object(
-            cfg_mod, "ModelParallelComponentPlacement", return_value=placement
+        placement.get_hardware_ranks.return_value = list(range(4))
+        with (
+            mock.patch.object(cfg_mod, "Cluster"),
+            mock.patch.object(
+                cfg_mod, "ModelParallelComponentPlacement", return_value=placement
+            ),
         ):
             return cfg_mod.validate_searchr1_cfg(cfg)
 
@@ -1027,6 +1037,7 @@ class TestSearchr1AsyncBatchDivisibility:
                 },
                 "actor": {
                     "training_backend": "megatron",
+                    "model": {},
                     "enable_dp_load_balance": True,
                 },
                 "agentloop": {
@@ -1059,16 +1070,64 @@ class TestSearchr1AsyncBatchDivisibility:
         placement.is_collocated = False
         placement.is_disaggregated = True
         placement.rollout_num_model_instances = 1
-        placement.actor_dp_size = actor_dp_size
-        with mock.patch.object(
-            cfg_mod, "ModelParallelComponentPlacement", return_value=placement
+        placement.get_hardware_ranks.return_value = list(range(actor_dp_size))
+        with (
+            mock.patch.object(cfg_mod, "Cluster"),
+            mock.patch.object(
+                cfg_mod, "ModelParallelComponentPlacement", return_value=placement
+            ),
         ):
             return cfg_mod.validate_searchr1_cfg(cfg)
 
-    def test_indivisible_batch_size_is_rejected(self):
+    @pytest.mark.parametrize("async_mode", [False, True])
+    def test_indivisible_batch_size_is_rejected(self, async_mode):
         cfg = self._make_cfg(rollout_batch_size=6)
+        cfg.runner.async_mode = async_mode
         with pytest.raises(ValueError, match="divisible"):
             self._validate(cfg, actor_dp_size=4)
+
+    @pytest.mark.parametrize("coefficient", ["kl_beta", "reinpp_kl_beta"])
+    def test_reference_kl_requires_reference_scores(self, coefficient):
+        cfg = self._make_cfg(rollout_batch_size=8)
+        cfg.algorithm[coefficient] = 0.001
+        with pytest.raises(ValueError, match="reference logprobs"):
+            self._validate(cfg, actor_dp_size=4)
+
+    @pytest.mark.parametrize("async_mode", [False, True])
+    def test_disaggregated_recompute_rejected(self, async_mode):
+        cfg = self._make_cfg(rollout_batch_size=8)
+        cfg.runner.async_mode = async_mode
+        cfg.algorithm.recompute_logprobs = True
+        cfg.rollout.return_logprobs = False
+        with pytest.raises(ValueError, match="recompute_logprobs=False"):
+            self._validate(cfg, actor_dp_size=4)
+
+    def test_sync_generation_multiplier_rejected(self):
+        cfg = self._make_cfg(rollout_batch_size=4)
+        cfg.runner.async_mode = False
+        cfg.algorithm.max_num_gen_batches = 2
+        with pytest.raises(ValueError, match="max_num_gen_batches=1"):
+            self._validate(cfg, actor_dp_size=2)
+
+    def test_fsdp_consumes_groups_across_all_actor_ranks(self):
+        from pathlib import Path
+
+        import rlinf.config as cfg_mod
+
+        root = Path(__file__).resolve().parents[2]
+        cfg = OmegaConf.load(
+            root / "examples/agent/searchr1/config/train_qwen2.5_fsdp.yaml"
+        )
+        cfg.cluster.component_placement = {"actor,rollout,reward": "0-3"}
+        cfg.actor.model.tensor_model_parallel_size = 2
+        cfg.data.rollout_batch_size = 2
+        with mock.patch.object(
+            cfg_mod, "Cluster", return_value=create_fake_cluster(1, 4)
+        ):
+            with pytest.raises(ValueError, match=r"actor data-parallel size \(4\)"):
+                cfg_mod.validate_searchr1_cfg(cfg)
+            cfg.data.rollout_batch_size = 4
+            cfg_mod.validate_searchr1_cfg(cfg)
 
     def test_divisible_batch_size_passes(self):
         cfg = self._validate(self._make_cfg(rollout_batch_size=8), actor_dp_size=4)
@@ -1103,6 +1162,7 @@ class TestSearchr1AsyncDiscardConfig:
                 },
                 "actor": {
                     "training_backend": "megatron",
+                    "model": {},
                     "enable_dp_load_balance": True,
                 },
                 "agentloop": {
@@ -1129,10 +1189,13 @@ class TestSearchr1AsyncDiscardConfig:
         placement = MagicMock()
         placement.is_collocated = False
         placement.is_disaggregated = True
-        placement.actor_dp_size = actor_dp_size
+        placement.get_hardware_ranks.return_value = list(range(actor_dp_size))
         placement.rollout_num_model_instances = 1
-        with mock.patch.object(
-            cfg_mod, "ModelParallelComponentPlacement", return_value=placement
+        with (
+            mock.patch.object(cfg_mod, "Cluster"),
+            mock.patch.object(
+                cfg_mod, "ModelParallelComponentPlacement", return_value=placement
+            ),
         ):
             return cfg_mod.validate_searchr1_cfg(cfg)
 
@@ -2212,6 +2275,7 @@ class TestSearchr1AsyncAdmissionCfg:
                 },
                 "actor": {
                     "training_backend": "megatron",
+                    "model": {},
                     "enable_dp_load_balance": True,
                 },
                 "agentloop": {
@@ -2254,10 +2318,13 @@ class TestSearchr1AsyncAdmissionCfg:
         placement = MagicMock()
         placement.is_collocated = False
         placement.is_disaggregated = True
-        placement.actor_dp_size = 4
+        placement.get_hardware_ranks.return_value = list(range(4))
         placement.rollout_num_model_instances = 2
-        with mock.patch.object(
-            cfg_mod, "ModelParallelComponentPlacement", return_value=placement
+        with (
+            mock.patch.object(cfg_mod, "Cluster"),
+            mock.patch.object(
+                cfg_mod, "ModelParallelComponentPlacement", return_value=placement
+            ),
         ):
             return cfg_mod.validate_searchr1_cfg(cfg)
 
@@ -2269,8 +2336,11 @@ class TestSearchr1AsyncAdmissionCfg:
         placement.is_collocated = True
         placement.is_disaggregated = False
         placement.placement_mode = PlacementMode.COLLOCATED
-        with mock.patch.object(
-            cfg_mod, "ModelParallelComponentPlacement", return_value=placement
+        with (
+            mock.patch.object(cfg_mod, "Cluster"),
+            mock.patch.object(
+                cfg_mod, "ModelParallelComponentPlacement", return_value=placement
+            ),
         ):
             with pytest.raises(ValueError, match="disaggregated placement.*COLLOCATED"):
                 cfg_mod.validate_searchr1_cfg(self._make_cfg())
@@ -2310,6 +2380,25 @@ class TestSearchr1AsyncAdmissionCfg:
             self._make_cfg(**{"rollout_buffer.max_inflight_groups": 3})
         )
         assert cfg.rollout_buffer.max_inflight_groups == 3
+
+    @pytest.mark.parametrize("threshold", [0, 2])
+    def test_separate_async_opd_bounds_all_outstanding_groups(self, threshold):
+        cfg = self._make_cfg(
+            **{
+                "reward.reward_type": "math",
+                "runner.execution_mode": "separate_async",
+                "distillation.enabled": True,
+                "distillation.teacher_models.math.model_path": "teacher",
+                "distillation.distillation_loss.mc_k": 4,
+                "algorithm.sampling_params.temperature": 1.0,
+                "algorithm.staleness_threshold": threshold,
+            }
+        )
+        checked = self._validate(cfg)
+        assert (
+            checked.rollout_buffer.max_buffered_groups
+            == (threshold + 1) * cfg.data.rollout_batch_size
+        )
 
     def test_staleness_threshold_errors(self):
         """algorithm.staleness_threshold, an embodied async setting, is

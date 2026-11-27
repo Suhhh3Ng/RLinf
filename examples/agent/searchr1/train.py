@@ -164,19 +164,23 @@ def main(cfg) -> None:
     }
 
     teacher_runtime = None
-    if build_distillation_plan(cfg).enabled:
+    distillation_plan = build_distillation_plan(cfg)
+    if distillation_plan.enabled:
         teacher_placement = TeacherComponentPlacement(cfg, cluster)
         teacher_placement.validate_disjoint(component_placement)
         teacher_runtime = launch_teacher_workers(cfg, cluster, teacher_placement)
 
-    if cfg.runner.get("async_mode", False):
+    use_async_runner = (
+        cfg.runner.get("async_mode", False) or distillation_plan.separate_async
+    )
+    if use_async_runner:
         runner_cls = AsyncAgentRunner
     elif critic_group is not None:
         runner_cls = AgentPPORunner
     else:
         runner_cls = AgentRunner
     rollout_buffer = None
-    if cfg.runner.get("async_mode", False):
+    if use_async_runner:
         # The buffer worker owns the dataloader and the admission budget;
         # one instance on the head node, like the search tool worker.
         rollout_buffer = RolloutBufferWorker.create_group(cfg, train_ds).launch(

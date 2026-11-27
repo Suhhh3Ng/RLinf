@@ -100,6 +100,42 @@ def _tp_process(rank, path):
                 torch.testing.assert_close(selected, expected_ids)
         teacher = torch.randn_like(original)
         mask = torch.tensor([[True, False, True], [True, True, False]])
+        from rlinf.algorithms.distillation.losses import compute_mc_pg_tokens
+
+        mc = DistillationLossConfig(loss_mode="k1", mc_k=3)
+        ids = torch.tensor([0, 4, 4]).expand(2, 3, 3)
+        t = teacher.log_softmax(-1).gather(-1, ids)
+        behavior = original.log_softmax(-1).gather(-1, ids) - 0.1
+        dense = original.clone().requires_grad_()
+        expected = compute_mc_pg_tokens(
+            dense.log_softmax(-1).gather(-1, ids), behavior, t, mask, mc
+        )
+        shard = (
+            torch.nn.functional.pad(original, (0, 1), value=100)[
+                ..., rank * 4 : (rank + 1) * 4
+            ]
+            .clone()
+            .requires_grad_()
+        )
+        actual = compute_vocab_parallel_distribution_loss(
+            shard,
+            ids,
+            t,
+            vocab_start=rank * 4,
+            vocab_end=(rank + 1) * 4,
+            vocab_size=7,
+            tp_group=dist.group.WORLD,
+            config=mc,
+            valid_mask=mask,
+            behavior_logprobs=behavior,
+        ).distribution_losses
+        torch.testing.assert_close(actual, expected)
+        expected.sum().backward()
+        actual.sum().backward()
+        torch.testing.assert_close(
+            shard.grad,
+            torch.nn.functional.pad(dense.grad, (0, 1))[..., rank * 4 : (rank + 1) * 4],
+        )
         for mode in MODES:
             for k in (3, -1):
                 config = DistillationLossConfig(
@@ -329,6 +365,99 @@ class TestDistillation(unittest.TestCase):
                             torch.autograd.grad(blocks, current, retain_graph=True)[0],
                         )
 
+    def test_mc_k_actor_loss_and_gradients_use_each_behavior_sample(self):
+        from types import SimpleNamespace
+
+        from rlinf.workers.actor.distillation import fsdp_distillation_forward
+
+        config = DistillationLossConfig(loss_mode="k1", mc_k=3)
+        tokens = torch.tensor([[0, 1, 2, 1]])
+        ids = torch.tensor([[[0, 0, 0], [1, 1, 0], [2, 1, 2], [1, 2, 2]]])
+        mask = torch.tensor([[False, True, False, True]])
+        teacher = torch.tensor(
+            [[[-1.0] * 3, [-0.7, -0.7, -1.5], [-1.0] * 3, [-0.1, -3.0, -3.0]]]
+        )
+        behavior = torch.tensor(
+            [[[-1.0] * 3, [-1.1, -1.1, -0.8], [-1.0] * 3, [-2.0, -0.5, -0.5]]]
+        )
+        batch = {
+            "input_ids": tokens,
+            "response_mask": mask,
+            "teacher_valid_mask": mask,
+            "teacher_logprobs": teacher,
+            "teacher_token_ids": ids,
+            "distillation_behavior_logprobs": behavior,
+        }
+        for separate in (False, True):
+            plan = DistillationPlan(
+                enabled=True,
+                separate_async=separate,
+                canonical_loss_mode="k1",
+                target_format="mc",
+                use_policy_gradient=True,
+                need_task_rewards=False,
+                mc_k=3,
+            )
+            actor = SimpleNamespace(
+                distillation_plan=plan,
+                distillation_loss_config=config,
+                compute_logprobs=lambda z, label: (
+                    z.log_softmax(-1).gather(-1, label[:, None]).squeeze(-1)
+                ),
+            )
+            z = torch.tensor(
+                [[[0.1, 0.3, 0.5], [0.2, 0.1, 0.5], [0.6, -0.1, 0.5], [0.0, 0.0, 0.0]]],
+                requires_grad=True,
+            )
+            output = fsdp_distillation_forward(
+                actor, z, batch, packed=False, starts=[0], ends=[4], response_only=False
+            )
+            loss, metrics = compute_distillation_loss(
+                output,
+                batch,
+                plan=plan,
+                config=config,
+                reduction=DistillationReductionContext(2),
+            )
+            current = z[:, :-1].log_softmax(-1).gather(-1, ids[:, 1:])
+            advantage = (teacher[:, 1:] - current).detach()
+            ratio = (current - behavior[:, 1:]).exp()
+            expected = -torch.minimum(
+                ratio * advantage, ratio.clamp(0.8, 1.28) * advantage
+            )
+            expected = expected[mask[:, 1:]].mean()
+            torch.testing.assert_close(loss, expected)
+            torch.testing.assert_close(
+                torch.autograd.grad(loss, z)[0], torch.autograd.grad(expected, z)[0]
+            )
+            self.assertEqual(metrics["distillation/token_count"].item(), 2)
+
+    def test_separate_async_derives_behavior_and_support(self):
+        cfg = {
+            "runner": {"execution_mode": "separate_async"},
+            "algorithm": {"sampling_params": {"temperature": 1.0}},
+            "distillation": {
+                "enabled": True,
+                "teacher_models": {"x": {"model_path": "teacher"}},
+            },
+        }
+        cfg["distillation"]["distillation_loss"] = loss = {"loss_mode": "k1", "mc_k": 4}
+        plan = build_distillation_plan(cfg)
+        self.assertTrue(plan.separate_async and plan.need_old_logprobs)
+        self.assertEqual((plan.target_format, plan.mc_k), ("mc", 4))
+        cfg["algorithm"]["recompute_logprobs"] = True
+        with self.assertRaisesRegex(ValueError, "behavior"):
+            build_distillation_plan(cfg)
+        del cfg["algorithm"]["recompute_logprobs"]
+        loss.update(loss_mode="reverse_kl_topk", mc_k=1, topk_source="student")
+        with self.assertRaisesRegex(ValueError, "Student top-k"):
+            build_distillation_plan(cfg)
+        cfg["runner"]["execution_mode"] = "sync"
+        self.assertTrue(build_distillation_plan(cfg).need_rollout_topk)
+        cfg["runner"]["async_mode"] = True
+        with self.assertRaisesRegex(ValueError, "disagrees"):
+            build_distillation_plan(cfg)
+
     def test_policy_gradient_rejects_greedy_sampling(self):
         cfg = {
             "distillation": {
@@ -370,6 +499,10 @@ class TestDistillation(unittest.TestCase):
             {"top_p": 0.9},
             {"top_k": 10},
             {"repetition_penalty": 1.1},
+            {"min_p": 0.1},
+            {"min_new_tokens": 2},
+            {"presence_penalty": 0.1},
+            {"logit_bias": {"3": 1}},
         ):
             with self.subTest(override=override):
                 cfg["rollout"]["sampling_params"] = {**sampling, **override}
@@ -387,6 +520,57 @@ class TestDistillation(unittest.TestCase):
             build_distillation_plan(cfg)
         cfg["rollout"]["sampling_params"] = sampling
         self.assertTrue(build_distillation_plan(cfg).use_policy_gradient)
+
+        for actor_sampling in ({"temperature": 0.5}, {}, None):
+            with self.subTest(actor_sampling=actor_sampling):
+                cfg["algorithm"]["sampling_params"] = actor_sampling
+                with self.assertRaisesRegex(
+                    ValueError, r"algorithm\.sampling_params\.temperature"
+                ):
+                    build_distillation_plan(cfg)
+
+    def test_async_joint_reward_grpo_uses_reasoning_preset(self):
+        from contextlib import nullcontext
+        from pathlib import Path
+        from types import SimpleNamespace
+
+        from omegaconf import OmegaConf
+
+        from rlinf.workers.actor.ma_fsdp_actor_worker import MAFSDPActor
+
+        root = Path(__file__).resolve().parents[2]
+        cfg = OmegaConf.load(
+            root
+            / "examples/reasoning/config/math/qwen3.5-2b-async-opd-mc4-pg-fsdp2-sglang.yaml"
+        )
+        cfg.distillation.distillation_loss.use_task_rewards = True
+        cfg.algorithm.group_size = 2
+        actor = MAFSDPActor.__new__(MAFSDPActor)
+        actor.cfg = cfg
+        actor.distillation_plan = build_distillation_plan(cfg)
+        actor.task_type = cfg.runner.task_type
+        actor.reinpp_kl_beta = 0.0
+        actor.kl_penalty_type = cfg.algorithm.kl_penalty_type
+        actor.worker_timer = nullcontext
+        actor.torch_platform = SimpleNamespace(
+            current_device=lambda: torch.device("cpu")
+        )
+        batch = {
+            "response_mask": [
+                torch.ones(3, dtype=torch.bool),
+                torch.ones(3, dtype=torch.bool),
+            ],
+            "rollout_logprobs": [torch.zeros(3), torch.zeros(3)],
+            "rewards": torch.tensor([0.0, 1.0]),
+            "input_ids": [
+                torch.ones(3, dtype=torch.long),
+                torch.ones(3, dtype=torch.long),
+            ],
+            "idx_to_traj": [0, 1],
+        }
+        advantages = actor.compute_advantages_and_returns(batch)["advantages"]
+        self.assertTrue((advantages[0] < 0).all())
+        torch.testing.assert_close(advantages[0], -advantages[1])
 
     def test_megatron_distribution_uses_model_vocabulary(self):
         import sys
@@ -864,6 +1048,7 @@ class TestDistillation(unittest.TestCase):
                 )
                 plan = build_distillation_plan(
                     {
+                        "algorithm": {"sampling_params": {"temperature": 1.0}},
                         "distillation": {
                             "enabled": True,
                             "teacher_models": {"default": {"model_path": "teacher"}},
@@ -871,7 +1056,7 @@ class TestDistillation(unittest.TestCase):
                                 "loss_mode": mode,
                                 "use_policy_gradient": config.use_policy_gradient,
                             },
-                        }
+                        },
                     }
                 )
                 microbatch_metrics = []
@@ -1185,6 +1370,93 @@ class TestDistillation(unittest.TestCase):
             mp.spawn(
                 _empty_rank_process, args=(directory + "/init",), nprocs=2, join=True
             )
+
+    def test_ma_fsdp_actor_reports_staleness_metrics(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from unittest import mock
+
+        from omegaconf import OmegaConf
+
+        from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+        from rlinf.workers.actor.ma_fsdp_actor_worker import MAFSDPActor
+
+        actor = object.__new__(MAFSDPActor)
+        actor.is_pipeline = False
+        actor.distillation_plan = DistillationPlan()
+        actor.loss_scale_fns = []
+        actor.pack_traj = False
+        actor.lr_sched_sync_with_optim = True
+        actor.torch_platform = SimpleNamespace(
+            current_device=lambda: torch.device("cpu")
+        )
+        actor.model = SimpleNamespace(train=lambda: None)
+        actor.worker_timer = lambda: nullcontext()
+        actor._load_weight_and_optimizer = lambda: None
+        actor.cfg = OmegaConf.create(
+            {
+                "data": {"rollout_batch_size": 1},
+                "algorithm": {
+                    "group_size": 1,
+                    "n_minibatches": 1,
+                    "loss_agg_func": "token-mean",
+                    "normalize_advantages": False,
+                    "shuffle_rollout": False,
+                },
+                "actor": {"micro_batch_size": 1, "seed": 1},
+            }
+        )
+        result = DynamicRolloutResult(
+            num_sequence=1,
+            group_size=1,
+            input_ids=[[1, 2, 3, 4]],
+            prompt_lengths=[2],
+            response_lengths=[2],
+            is_end=[True],
+            rewards=[1.0],
+            idx_to_traj=[0],
+            version_start=[2],
+            version_end=[3],
+            group_id=7,
+        )
+        fake_batch = {
+            "input_ids": [torch.tensor([1, 2, 3, 4])],
+            "response_mask": [torch.tensor([False, False, True, True])],
+            "rollout_logprobs": [torch.tensor([0.0, 0.0, -0.5, -0.4])],
+            "advantages": [torch.tensor([0.0, 0.0, 1.0, 1.0])],
+            "idx_to_traj": [0],
+        }
+        actor.get_step_batch = lambda _channel: (fake_batch, [result])
+        actor.compute_advantages_and_returns = lambda batch: batch
+        actor._compute_rollout_metrics = lambda _batch: {"response_length": 2.0}
+        actor.get_rollout_metrics_group = lambda _batch: "dp_group"
+        actor.training_step = lambda batch: {"actor/loss": 0.0}
+
+        def _fake_all_gather(output, obj, group=None):
+            output[0] = obj
+
+        with (
+            mock.patch("torch.distributed.get_world_size", return_value=1),
+            mock.patch("torch.distributed.get_rank", return_value=0),
+            mock.patch(
+                "torch.distributed.all_gather_object", side_effect=_fake_all_gather
+            ),
+            mock.patch(
+                "rlinf.workers.actor.ma_fsdp_actor_worker.restore_source_dp_normalization"
+            ),
+            mock.patch(
+                "rlinf.workers.actor.ma_fsdp_actor_worker.pad_actor_batch_rows",
+                side_effect=lambda batch, *_args: batch,
+            ),
+        ):
+            rollout_metrics, training_metrics = actor.run_training(
+                input_channel=None, version=5
+            )
+        self.assertEqual(training_metrics, [{"actor/loss": 0.0}])
+        self.assertEqual(rollout_metrics["response_length"], 2.0)
+        self.assertEqual(rollout_metrics["data_staleness/mean"], 3.0)
+        self.assertEqual(rollout_metrics["version_span/mean"], 1.0)
+        self.assertEqual(rollout_metrics["queue_steps/mean"], 2.0)
 
 
 if __name__ == "__main__":

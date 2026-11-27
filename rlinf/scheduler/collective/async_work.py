@@ -511,19 +511,26 @@ class AsyncChannelCommWork(AsyncWork):
         self._async_comm_work = async_comm_work
         # The async_comm_work's value is not necessarily the data of the get query associated with the query_id
         # Only when the query_id's Future is set is the data available
-        self._query_id = query_id
         self._channel_actor = channel_actor
         self._peer = peer
         with AsyncChannelCommWork.store_lock:
-            self._data_future = AsyncChannelCommWork.channel_data_store.setdefault(
-                peer, {}
-            ).setdefault(query_id, Future())
+            self._data_future = self._match_query(peer, query_id)
         # Runs on success and on failure: a failed recv has to reach the
         # gets still waiting on this channel rank.
         self._async_comm_work.add_done_callback(lambda _: self._store_channel_data())
 
+    @classmethod
+    def _match_query(cls, peer: tuple[str, int], query_id: int) -> Future:
+        """Pair one receive handle with one delivery, in either order under store_lock."""
+        peer_store = cls.channel_data_store.setdefault(peer, {})
+        future = peer_store.pop(query_id, None)
+        if future is None:
+            future = Future()
+            peer_store[query_id] = future
+        return future
+
     def _store_channel_data(self):
-        """Store channel data in the channel data store."""
+        """Deliver the reply to its query even if another receive carried it."""
         try:
             data, query_id = self._async_comm_work.wait()
         except Exception as exc:
@@ -550,9 +557,7 @@ class AsyncChannelCommWork(AsyncWork):
                 # The rank failed earlier: this data cannot be trusted, and
                 # storing it would leave an entry no get ever takes.
                 return
-            data_future = AsyncChannelCommWork.channel_data_store.setdefault(
-                self._peer, {}
-            ).setdefault(query_id, Future())
+            data_future = self._match_query(self._peer, query_id)
             if not data_future.done():
                 data_future.set_result(data)
 
@@ -565,10 +570,6 @@ class AsyncChannelCommWork(AsyncWork):
         """
         if not self._data_future.done():
             await _await_torch_future(self._data_future)
-        with AsyncChannelCommWork.store_lock:
-            AsyncChannelCommWork.channel_data_store.get(self._peer, {}).pop(
-                self._query_id, None
-            )
         return self._data_future.value()
 
     def wait(self):
@@ -579,10 +580,6 @@ class AsyncChannelCommWork(AsyncWork):
 
         """
         self._data_future.wait()
-        with AsyncChannelCommWork.store_lock:
-            AsyncChannelCommWork.channel_data_store.get(self._peer, {}).pop(
-                self._query_id, None
-            )
         return self._data_future.value()
 
     def done(self):

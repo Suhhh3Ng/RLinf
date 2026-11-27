@@ -25,6 +25,7 @@ import torch.distributed
 
 if TYPE_CHECKING:
     from rlinf.data.schema.embodied_types import Trajectory
+    from rlinf.data.schema.reasoning_results import DynamicRolloutResult
 
 
 @dataclass
@@ -32,7 +33,7 @@ class VersionedTrajectoryRecord:
     """Per-trajectory weight-version record for staleness statistics.
 
     One record per trajectory in a training step; groups are identified by
-    `group_index` (unique within the step after the caller offsets it by rank).
+    `group_index` (unique within the training step).
     """
 
     group_index: int
@@ -41,7 +42,7 @@ class VersionedTrajectoryRecord:
     generated_tokens: int
     call_count: int
     cross_version_calls: int
-    reward: float
+    reward: float | None
     token_weighted_version_start_sum: int
 
 
@@ -72,7 +73,8 @@ def compute_staleness_metrics(
             group_completion.get(record.group_index, record.completion_version),
             record.completion_version,
         )
-        group_rewards.setdefault(record.group_index, []).append(record.reward)
+        if record.reward is not None:
+            group_rewards.setdefault(record.group_index, []).append(record.reward)
 
     num_groups = len(group_earliest)
     group_staleness = {
@@ -141,16 +143,118 @@ def compute_staleness_metrics(
             ) / max(len(quartile_records), 1)
             quartile_start += size
 
-    metrics["equal_reward_group_ratio"] = (
-        sum(1 for rewards in group_rewards.values() if len(set(rewards)) == 1)
-        / num_groups
-    )
-    metrics["zero_reward_group_ratio"] = (
-        sum(1 for rewards in group_rewards.values() if all(r == 0 for r in rewards))
-        / num_groups
-    )
+    if group_rewards:
+        metrics["equal_reward_group_ratio"] = sum(
+            1 for rewards in group_rewards.values() if len(set(rewards)) == 1
+        ) / len(group_rewards)
+        metrics["zero_reward_group_ratio"] = sum(
+            1 for rewards in group_rewards.values() if all(r == 0 for r in rewards)
+        ) / len(group_rewards)
 
     return metrics
+
+
+def extract_versioned_trajectory_records(
+    rollout_results: Sequence["DynamicRolloutResult"],
+    dp_rank: int = 0,
+    dp_size: int = 1,
+) -> list[VersionedTrajectoryRecord] | None:
+    """Extract per-trajectory weight-version records from rollout results.
+
+    Returns None when any result lacks versions (synchronous training).
+    Preserves buffer group IDs; untagged results receive a negative ID
+    unique to the local position and data-parallel rank.
+    """
+    records = []
+    for result_index, rollout_result in enumerate(rollout_results):
+        if (
+            rollout_result is None
+            or rollout_result.version_start is None
+            or rollout_result.version_end is None
+        ):
+            return None
+        num_trajectories = (
+            max(rollout_result.idx_to_traj) + 1 if rollout_result.idx_to_traj else 0
+        )
+        earliest_versions: list[int | None] = [None] * num_trajectories
+        completion_versions: list[int | None] = [None] * num_trajectories
+        generated_tokens = [0] * num_trajectories
+        call_counts = [0] * num_trajectories
+        cross_version_calls = [0] * num_trajectories
+        turn_rewards = [0.0] * num_trajectories
+        token_weighted_version_start_sums = [0] * num_trajectories
+        for turn_index, traj_index in enumerate(rollout_result.idx_to_traj):
+            turn_tokens = rollout_result.response_lengths[turn_index]
+            version_start = rollout_result.version_start[turn_index]
+            version_end = rollout_result.version_end[turn_index]
+            earliest_versions[traj_index] = (
+                version_start
+                if earliest_versions[traj_index] is None
+                else min(earliest_versions[traj_index], version_start)
+            )
+            completion_versions[traj_index] = (
+                version_end
+                if completion_versions[traj_index] is None
+                else max(completion_versions[traj_index], version_end)
+            )
+            generated_tokens[traj_index] += turn_tokens
+            call_counts[traj_index] += 1
+            cross_version_calls[traj_index] += int(version_start != version_end)
+            if rollout_result.rewards is not None:
+                turn_rewards[traj_index] += rollout_result.rewards[turn_index]
+            token_weighted_version_start_sums[traj_index] += version_start * turn_tokens
+        group_id = rollout_result.group_id
+        if group_id is None:
+            group_id = -(result_index * dp_size + dp_rank + 1)
+        for traj_index, calls in enumerate(call_counts):
+            if calls == 0:
+                continue
+            records.append(
+                VersionedTrajectoryRecord(
+                    group_index=group_id,
+                    earliest_version=earliest_versions[traj_index],
+                    completion_version=completion_versions[traj_index],
+                    generated_tokens=generated_tokens[traj_index],
+                    call_count=calls,
+                    cross_version_calls=cross_version_calls[traj_index],
+                    reward=turn_rewards[traj_index] / calls
+                    if rollout_result.rewards is not None
+                    else None,
+                    token_weighted_version_start_sum=(
+                        token_weighted_version_start_sums[traj_index]
+                    ),
+                )
+            )
+    return records
+
+
+def compute_dp_staleness_metrics(
+    rollout_results: Sequence["DynamicRolloutResult"],
+    version: int | None,
+    dp_group,
+) -> dict[str, float] | None:
+    """Gather versioned trajectory records across a DP group and compute staleness metrics."""
+    if version is None or dp_group is None:
+        return None
+
+    dp_world_size = torch.distributed.get_world_size(dp_group)
+    local_records = extract_versioned_trajectory_records(
+        rollout_results, torch.distributed.get_rank(dp_group), dp_world_size
+    )
+    has_version_list = [None] * dp_world_size
+    torch.distributed.all_gather_object(
+        has_version_list, local_records is not None, group=dp_group
+    )
+    if not all(flag is True for flag in has_version_list):
+        return None
+
+    local_records = local_records or []
+    records_by_rank = [None] * dp_world_size
+    torch.distributed.all_gather_object(records_by_rank, local_records, group=dp_group)
+    all_records = [
+        record for rank_records in records_by_rank for record in rank_records
+    ]
+    return compute_staleness_metrics(all_records, version)
 
 
 def mean_bool_tensor_rate(

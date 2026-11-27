@@ -313,11 +313,30 @@ class Scheduler(_Scheduler):
                 )
             self.weight_norm_dict = None
 
-        self._handle_cache_after_sync(recv_req.pause_mode)
-        return SyncHFWeightOutput()
+        return self._acknowledge_cache_sync(recv_req.pause_mode)
 
-    def _handle_cache_after_sync(self, pause_mode: Optional[str]):
-        """Handle prefix tree / KV caches at the end of `sync_hf_weight`.
+    def _acknowledge_cache_sync(self, pause_mode: Optional[str]) -> SyncHFWeightOutput:
+        try:
+            error = self._handle_cache_after_sync(pause_mode)
+        except Exception as exc:
+            error = f"cache flush after weight sync failed: {exc!r}"
+
+        # Only the leader sends a reply to the tokenizer for the TP shards.
+        if self.tp_size > 1 and pause_mode != "in_place":
+            errors = [None] * self.tp_size
+            torch.distributed.all_gather_object(errors, error, group=self.tp_cpu_group)
+            error = next(
+                (
+                    f"TP rank {rank}: {reason}"
+                    for rank, reason in enumerate(errors)
+                    if reason
+                ),
+                None,
+            )
+        return SyncHFWeightOutput(error=error)
+
+    def _handle_cache_after_sync(self, pause_mode: Optional[str]) -> Optional[str]:
+        """Return an error if the cache cannot safely acknowledge the new weights.
 
         Not paused (synchronous training) or "drain": the engine is fully
         idle, a normal flush must succeed. "in_place": in-flight requests
@@ -328,7 +347,7 @@ class Scheduler(_Scheduler):
         if pause_mode in (None, "drain"):
             success = self.flush_cache()
             if success is False:
-                logger.warning(
+                return (
                     f"flush_cache after weight sync did not fully flush "
                     f"(running={len(self.running_batch.reqs)}, "
                     f"waiting={len(self.waiting_queue)}); "
@@ -353,12 +372,11 @@ class Scheduler(_Scheduler):
                 if not preconditions[1]
                 else "overlap result queue not empty"
             )
-            logger.warning(
+            return (
                 f"retract forced flush skipped: {reason}; "
                 f"running={len(self.running_batch.reqs)}, "
                 f"waiting={len(self.waiting_queue)}"
             )
-            return
 
         saved_queue = self.waiting_queue
         self.waiting_queue = []
@@ -369,8 +387,8 @@ class Scheduler(_Scheduler):
             success = self.flush_cache()
         finally:
             self.waiting_queue = saved_queue
-        if success is False:
-            logger.warning(
+        if not success:
+            return (
                 f"retract forced flush after weight sync did not fully flush; "
                 f"running={len(self.running_batch.reqs)}, "
                 f"waiting={len(self.waiting_queue)}"
@@ -422,6 +440,22 @@ class Scheduler(_Scheduler):
         self.weight_reload = weight_reload
         if weight_reload == "sync":
             self.cfg = config
+            from rlinf.algorithms.distillation.config import build_distillation_plan
+
+            mc_k = build_distillation_plan(config).mc_k
+            if mc_k > 1:
+                from sglang.srt.layers.sampler import Sampler
+
+                from rlinf.hybrid_engines.sglang.common.mc_sampler import MCSampler
+
+                runner = self.tp_worker.worker.model_runner
+                if type(runner.sampler) is not Sampler or not hasattr(
+                    Sampler, "_attach_logprobs_to_output"
+                ):
+                    raise ValueError(
+                        "MC-K requires the SGLang logprob sampler (0.5.12.post1)"
+                    )
+                runner.sampler = MCSampler(mc_k)
             self._actor_group_name = self.cfg.actor.group_name
             self.placement_mode = placement.placement_mode
             self.rollout_sync_mode = placement._rollout_sync_mode

@@ -56,6 +56,7 @@ from rlinf.utils.distributed import (
     balance_rollout_groups,
     compute_rollout_metrics_dynamic,
 )
+from rlinf.utils.metric_utils import compute_dp_staleness_metrics
 from rlinf.utils.placement import (
     ModelParallelComponentPlacement,
 )
@@ -74,8 +75,7 @@ from rlinf.workers.actor.fsdp_actor_worker import (
 class MAFSDPActor(FSDPActor):
     """FSDP actor for Search-R1 multi-agent dynamic rollouts.
 
-    The actor requires collocated placement because dynamic rollout batches are
-    consumed and trained within the same actor group.
+    Each DP rank consumes complete groups before balancing the retained turns.
     """
 
     def __init__(
@@ -90,9 +90,9 @@ class MAFSDPActor(FSDPActor):
             "MAFSDPActor requires agentloop.is_dynamic_rollout_batch=True"
         )
         self.placement = placement
-        assert self.placement.is_collocated, (
-            "Only collocated placement is supported for multi-agent actor"
-        )
+        assert self.placement.is_collocated or (
+            self.distillation_plan.separate_async and self.placement.is_disaggregated
+        ), "MAFSDPActor requires collocated placement or separate_async distillation"
         if self.cfg.algorithm.get("importance_sampling_fix", False):
             raise ValueError(
                 "importance_sampling_fix is not supported for dynamic rollout batch"
@@ -214,13 +214,14 @@ class MAFSDPActor(FSDPActor):
                         "teacher_valid_mask",
                         "teacher_token_ids",
                         "teacher_logprobs",
+                        "distillation_behavior_logprobs",
                     )
                     if key in m_batch
                 },
                 seq_width,
                 self.tokenizer.eos_token_id,
                 device,
-                cpu_keys=("teacher_logprobs",),
+                cpu_keys=("teacher_logprobs", "distillation_behavior_logprobs"),
             )
             return distillation_model_forward(
                 self,
@@ -548,16 +549,23 @@ class MAFSDPActor(FSDPActor):
         return rollout_metrics
 
     def run_training(
-        self, input_channel: Channel, do_offload=False
+        self,
+        input_channel: Channel,
+        do_offload=False,
+        version: Optional[int] = None,
+        payload_channels: Optional[list[Channel]] = None,
     ) -> tuple[dict, list | None]:
         assert not do_offload, (
             "do_offload argument of run_inference/run_training is not supported in FSDP for now"
+        )
+        assert not payload_channels, (
+            "MAFSDPActor does not support session-server payload_channels"
         )
         assert not self.is_pipeline or self.distillation_plan.enabled, (
             "MAFSDPActor currently only supports collocated training"
         )
 
-        global_batch, _ = self.get_step_batch(input_channel)
+        global_batch, rollout_results = self.get_step_batch(input_channel)
         if self.distillation_plan.enabled:
             global_batch = self.prepare_distillation_targets(global_batch)
             if global_batch is None:
@@ -585,6 +593,13 @@ class MAFSDPActor(FSDPActor):
             )
 
         rollout_metrics = self._compute_rollout_metrics(global_batch)
+        staleness_metrics = compute_dp_staleness_metrics(
+            rollout_results,
+            version,
+            self.get_rollout_metrics_group(global_batch),
+        )
+        if rollout_metrics is not None and staleness_metrics:
+            rollout_metrics.update(staleness_metrics)
 
         scale_context = {
             "folding_scale": [],
@@ -677,7 +692,7 @@ class MAFSDPActor(FSDPActor):
                 advantages, _ = calculate_adv_and_returns(
                     task_type=self.task_type,
                     adv_type=self.cfg.algorithm.adv_type,
-                    advantage_mode=self.cfg.algorithm.advantage_mode,
+                    advantage_mode=self.cfg.algorithm.get("advantage_mode", "turn"),
                     rewards=batch["rewards"].to(self.torch_platform.current_device()),
                     loss_mask=[
                         row.to(self.torch_platform.current_device()) for row in mask

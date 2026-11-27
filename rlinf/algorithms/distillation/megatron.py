@@ -20,6 +20,7 @@ from torch import Tensor
 
 from .config import DistillationLossConfig
 from .fsdp import DistillationDistributionOutput
+from .losses import compute_mc_pg_tokens
 
 
 @torch.no_grad()
@@ -81,6 +82,7 @@ def compute_vocab_parallel_distribution_loss(
     tp_group,
     config: DistillationLossConfig,
     valid_mask: Tensor,
+    behavior_logprobs: Tensor | None = None,
 ) -> DistillationDistributionOutput:
     """Evaluate full local shards or replicated sparse targets.
 
@@ -131,15 +133,22 @@ def compute_vocab_parallel_distribution_loss(
         valid_ids = ids[mask]
         if ((valid_ids < 0) | (valid_ids >= vocab_size)).any():
             raise ValueError("Teacher IDs must belong to the Student output vocabulary")
-        ordered = valid_ids.sort(dim=-1).values
-        if (ordered[..., 1:] == ordered[..., :-1]).any():
-            raise ValueError(
-                "Teacher support must contain unique IDs at every valid position"
-            )
+        if config.mc_k == 1:
+            ordered = valid_ids.sort(dim=-1).values
+            if (ordered[..., 1:] == ordered[..., :-1]).any():
+                raise ValueError(
+                    "Teacher support must contain unique IDs at every valid position"
+                )
         owned = (ids >= vocab_start) & (ids < min(vocab_end, vocab_size))
         local_ids = (ids - vocab_start).clamp(0, z.shape[-1] - 1)
         selected = torch.where(owned, z.gather(-1, local_ids), 0.0)
         qlog = _Sum.apply(selected, tp_group, False) - log_z
+        if config.mc_k > 1:
+            if behavior_logprobs is None:
+                raise ValueError("MC-K requires behavior logprobs for the selected IDs")
+            loss = compute_mc_pg_tokens(qlog, behavior_logprobs, t, mask, config)
+            zero = torch.zeros_like(loss)
+            return DistillationDistributionOutput(loss, zero, zero, zero)
         p, q = t.exp(), qlog.exp()
         pmass, qmass = p.sum(-1), q.sum(-1)
         if (pmass[mask] > 1 + 1e-5).any():

@@ -663,7 +663,11 @@ class TestTeacherClient(unittest.IsolatedAsyncioTestCase):
                         "request_id": payload["request_id"],
                         "teacher_key": key,
                         "model_fingerprint": "wrong" if self.wrong_model else model,
-                        "target_format": "sparse" if selected else "sampled",
+                        "target_format": "mc"
+                        if payload.get("mc_k", 1) > 1
+                        else "sparse"
+                        if selected
+                        else "sampled",
                         "student_policy_version": payload.get("student_policy_version"),
                         "token_ids": selected or [[0], [3], [2]],
                         "logprobs": [
@@ -695,6 +699,119 @@ class TestTeacherClient(unittest.IsolatedAsyncioTestCase):
 
     async def asyncTearDown(self):
         await self.runner.cleanup()
+
+    async def test_mc_rows_survive_output_chunks(self):
+        from dataclasses import fields
+        from itertools import product
+        from unittest.mock import Mock
+
+        import pytest
+
+        pytest.importorskip("sglang", minversion="0.5.12.post1")
+        from sglang.srt.managers.io_struct import BatchStrOutput, BatchTokenIDOutput
+        from sglang.srt.managers.tokenizer_manager import ReqState
+
+        from rlinf.hybrid_engines.sglang.common.tokenizer_manager import (
+            TokenizerManager,
+        )
+        from rlinf.workers.teacher.scoring import read_mc_samples
+
+        for output_type, incremental in product(
+            (BatchTokenIDOutput, BatchStrOutput), (False, True)
+        ):
+            manager = TokenizerManager.__new__(TokenizerManager)
+            manager.enable_metrics = manager.patch_return_output_ids = False
+            manager.dump_requests_folder = manager.crash_dump_folder = None
+            manager.server_args = SimpleNamespace(
+                batch_notify_size=8,
+                weight_version="0",
+                skip_tokenizer_init=False,
+                incremental_streaming_output=incremental,
+                speculative_algorithm=None,
+                enable_lora=False,
+                dp_size=1,
+            )
+            timing = Mock(first_token_time=1)
+            timing.trace_ctx.tracing_enable = False
+            state = ReqState(
+                out_list=[],
+                finished=False,
+                event=asyncio.Event(),
+                time_stats=timing,
+                obj=SimpleNamespace(
+                    return_logprob=True,
+                    top_logprobs_num=0,
+                    token_ids_logprob=None,
+                    return_text_in_logprobs=False,
+                    stream=incremental,
+                ),
+            )
+            manager.rid_to_state = {"query": state}
+            for start, stop in ((0, 50), (50, 51)):
+                ids = list(range(start, stop))
+                out = output_type(**{field.name: None for field in fields(output_type)})
+                out.rids = ["query"]
+                out.finished_reasons = [None if stop == 50 else {"type": "length"}]
+                out.prompt_tokens = [2]
+                out.reasoning_tokens = out.cached_tokens = out.retraction_counts = [0]
+                out.completion_tokens = [stop]
+                out.output_ids = [ids]
+                out.output_strs = ["x" * len(ids)]
+                out.input_token_logprobs_val = out.input_token_logprobs_idx = [[]]
+                out.output_token_logprobs_idx = [ids]
+                out.output_token_logprobs_val = [[-0.5] * len(ids)]
+                out.customized_info = {
+                    "mc_extra_ids": [[[tok + 1] for tok in ids]],
+                    "mc_extra_logprobs": [[[-1.0] for _ in ids]],
+                }
+                await manager._handle_batch_output(out)
+            if incremental:
+                self.assertEqual(len(state.out_list), 2)
+                output = manager._coalesce_streaming_chunks(state.out_list, "query")
+            else:
+                output = state.out_list[0]
+            rows = read_mc_samples(output, mc_k=2)
+            self.assertEqual(rows, [([i, i + 1], [-0.5, -1.0]) for i in range(51)])
+
+    async def test_mc_teacher_scores_duplicates_and_preserves_behavior(self):
+        from rlinf.algorithms.distillation.config import DistillationPlan
+        from rlinf.data.schema.distillation import teacher_targets_to_batch
+        from rlinf.workers.teacher.scoring import RolloutTeacherScorer, read_mc_samples
+
+        scorer = object.__new__(RolloutTeacherScorer)
+        scorer.plan = DistillationPlan(
+            enabled=True, separate_async=True, mc_k=3, target_format="mc"
+        )
+        scorer.client = TeacherClient([self.endpoint], remember_completed=False)
+        scorer.fingerprint, scorer.teacher_key = "tokenizer", "default"
+        result = {
+            "output_ids": [3, 2],
+            "meta_info": {
+                "output_token_logprobs": [(-0.2, 3, None), (-1.3, 2, None)],
+                "mc_extra_ids": [[3, 3], [1, 2]],
+                "mc_extra_logprobs": [[-0.2, -0.2], [-1.5, -1.3]],
+            },
+        }
+        try:
+            rows = read_mc_samples(result, 3)
+            target = await scorer.score_sequence([1], [3, 2], "sample", mc_samples=rows)
+            batch = teacher_targets_to_batch([target], [1], [2], 4, response_only=False)
+            self.assertEqual(batch["teacher_token_ids"][0, 1].tolist(), [3, 3, 3])
+            torch.testing.assert_close(
+                batch["distillation_behavior_logprobs"][0, 2],
+                torch.tensor([-1.3, -1.5, -1.3]),
+            )
+            self.assertEqual(
+                batch["teacher_valid_mask"].tolist(), [[False, True, True, False]]
+            )
+            with self.assertRaisesRegex(ValueError, "matching rollout candidates"):
+                await scorer.score_sequence(
+                    [1, 1], [3, 2], "bad-length", mc_samples=rows[1:]
+                )
+            with self.assertRaisesRegex(ValueError, "generated token"):
+                await scorer.score_sequence([1], [4, 2], "bad", mc_samples=rows)
+        finally:
+            await scorer.close()
 
     async def test_rollout_student_topk_is_scored_before_actor_training(self):
         from rlinf.algorithms.distillation.config import DistillationPlan
@@ -1071,6 +1188,25 @@ class TestTeacherEngine(unittest.TestCase):
                 torch.testing.assert_close(
                     target.logprobs[1:],
                     expected.gather(-1, torch.tensor(selected[1:])),
+                    atol=tolerance,
+                    rtol=2e-4,
+                )
+                draws = tuple((token, token, 1) for token in tokens)
+                mc = replace(
+                    req,
+                    request_id="engine-mc",
+                    topk=None,
+                    mc_k=3,
+                    selected_token_ids=draws,
+                    student_policy_version=None,
+                )
+                target = await backend.score(mc)
+                torch.testing.assert_close(
+                    target.token_ids[1:], torch.tensor(draws[1:])
+                )
+                torch.testing.assert_close(
+                    target.logprobs[1:],
+                    expected.gather(-1, torch.tensor(draws[1:])),
                     atol=tolerance,
                     rtol=2e-4,
                 )

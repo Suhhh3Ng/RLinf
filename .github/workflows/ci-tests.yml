@@ -157,6 +157,7 @@ jobs:
               - 'rlinf/workers/rollout_buffer/**'
               - 'rlinf/runners/agent_runner.py'
               - 'rlinf/runners/agent_ppo_runner.py'
+              - 'rlinf/runners/agent_training.py'
               - 'rlinf/runners/async_agent_runner.py'
               - 'rlinf/runners/agentlightning_runner.py'
               - 'rlinf/runners/reasoning_runner.py'
@@ -243,6 +244,7 @@ jobs:
               - 'rlinf/workers/actor/distillation.py'
               - 'rlinf/workers/actor/megatron_distillation.py'
               - 'rlinf/workers/rollout_buffer/**'
+              - 'rlinf/runners/agent_training.py'
               - 'rlinf/runners/async_agent_runner.py'
               # test_data.py loads this script to test reward split preprocessing.
               - 'examples/reward/preprocess_reward_dataset.py'
