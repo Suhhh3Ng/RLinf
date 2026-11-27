@@ -46,6 +46,7 @@ bash examples/embodiment/run_embodiment.sh maniskill_ppo_mlp
 
 ## 最新动态
 
+- [2026/11] 🔥 RLinf 支持 [EnvScaler](https://github.com/RUC-NLPIR/EnvScaler) 多轮工具调用强化学习（对话与非对话模式 GRPO）及 EnvScaler + DAPO 多 Teacher on-policy 蒸馏。文档：[EnvScaler](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/agentic/envscaler.html)。
 - [2026/11] 🔥 RLinf 支持同步与异卡异步 LLM on-policy 蒸馏（含 MC-K policy-gradient 采样），支持单/多冻结 Teacher、FSDP 或 Megatron Actor，并可结合任务奖励联合训练。文档：[LLM OPD](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/agentic/math_reasoning/opd.html)。
 - [2026/11] 🔥 RLinf 支持 SuperMimic，在 MuJoCo Warp 中用可微世界模型训练 Unitree G1 全身动作跟踪 policy，并集成多卡 FSDP2、CUDAGraph 与 bf16 混合精度优化。在 NVIDIA A800 上，相较官方单卡实现（0.515 秒/更新），RLinf 单卡吞吐提升至 **1.34 倍**（0.383 秒/更新），4 卡提升至 **2.27 倍**（0.227 秒/更新，约 23 分钟完成 6000 次更新）；在 40 条 LAFAN1 片段上性能与论文对齐，归一化回报达 **0.856**（论文为 0.82）且 **0** 摔倒。文档：[SuperMimic](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/supermimic.html)。
 - [2026/11] 🔥 RLinf 新增 FlexRLT，可直接用冻结 VLA 的特征训练小型 actor 和 critic，并分别选择特征表示、网络、AC/TD3 算法及 STEAM 门控。文档：[FlexRLT](https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/embodied/flexrlt.html)。
@@ -277,6 +278,11 @@ RLinf 支持监督微调（SFT）、仿真强化学习和真机强化学习。�
                   <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/agentic/wideseek_r1/index.html">Qwen3-4B</a> ✅</li>
                 </ul>
               </li>
+            </ul>
+          </li>
+          <li><b>工具调用智能体强化学习</b>
+            <ul style="margin-left: 0; padding-left: 16px;">
+              <li><a href="https://rlinf.readthedocs.io/zh-cn/latest/rst_source/examples/agentic/envscaler.html">Qwen3-1.7B / 8B（EnvScaler）</a> ✅</li>
             </ul>
           </li>
           <li><b>几何推理强化学习</b>

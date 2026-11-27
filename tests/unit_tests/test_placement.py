@@ -1134,6 +1134,40 @@ class TestSearchr1AsyncBatchDivisibility:
         assert cfg.data.rollout_batch_size == 8
 
 
+@pytest.mark.parametrize(
+    ("batch_size", "multiplier", "actor_placement", "error"),
+    [
+        (4, 1, "0-1", None),
+        (3, 1, "0-1", r"actor data-parallel size \(2\)"),
+        (3, 1, "0-1:0", r"actor data-parallel size \(2\)"),
+        (4, 2, "0-1", "max_num_gen_batches=1"),
+    ],
+)
+def test_envscaler_sync_actor_quota(batch_size, multiplier, actor_placement, error):
+    from pathlib import Path
+
+    import rlinf.config as cfg_mod
+
+    cfg = OmegaConf.load(
+        Path(__file__).resolve().parents[2]
+        / "examples/agent/envscaler/config/train.yaml"
+    )
+    cfg.cluster.component_placement = {
+        "actor": actor_placement,
+        "rollout,reward": "0-1",
+    }
+    cfg.data.rollout_batch_size = batch_size
+    cfg.algorithm.group_size = 2
+    cfg.algorithm.n_minibatches = 1
+    cfg.algorithm.max_num_gen_batches = multiplier
+    with mock.patch.object(cfg_mod, "Cluster", return_value=create_fake_cluster(1, 2)):
+        if error:
+            with pytest.raises(ValueError, match=error):
+                cfg_mod.validate_cfg(cfg)
+        else:
+            cfg_mod.validate_cfg(cfg)
+
+
 class TestSearchr1AsyncDiscardConfig:
     """validate_searchr1_cfg: discard-related validation of async runs."""
 

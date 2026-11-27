@@ -21,9 +21,9 @@ Choose a Track
      - GRPO, PPO, OPD (text & visual reasoning)
      - :doc:`Moonlight-16B <math_reasoning/moonlight>`, :doc:`Qwen2.5 GRPO <math_reasoning/reasoning>`, :doc:`Qwen2.5 PPO <math_reasoning/reasoning_ppo>`, :doc:`LLM OPD <math_reasoning/opd>`, :doc:`Qwen3-VL Geo3K <qwen3_vl_geo3k>`
    * - :doc:`Agentic RL <agents/index>`
-     - Agent Lightning, GLM-4.7-Flash, Qwen2.5, Qwen3-4B
-     - Multi-turn tools, MARL, online RL
-     - :doc:`AgentLightning <agentlightning_calc_x>`, :doc:`Coding Online RL <coding_online_rl>`, :doc:`rStar2 <rstar2>`, :doc:`Search-R1 <searchr1/index>`, :doc:`WideSeek-R1 <wideseek_r1/index>`
+     - Agent Lightning, GLM-4.7-Flash, Qwen2.5, Qwen3 (1.7B / 4B / 8B)
+     - Multi-turn tools, MARL, online RL, MOPD
+     - :doc:`AgentLightning <agentlightning_calc_x>`, :doc:`Coding Online RL <coding_online_rl>`, :doc:`EnvScaler <envscaler>`, :doc:`rStar2 <rstar2>`, :doc:`Search-R1 <searchr1/index>`, :doc:`WideSeek-R1 <wideseek_r1/index>`
    * - :doc:`Image & Video Generation <../video_models>`
      - SD3.5 Medium, Wan2.2 TI2V 5B (Diffusers)
      - DiffusionART, Diffusion-NFT, ReFL
@@ -82,6 +82,12 @@ Agentic RL
       :link-type: doc
 
       End-to-end online RL for IDE code completion combining RLinf with the Continue extension.
+
+   .. grid-item-card:: EnvScaler
+      :link: envscaler
+      :link-type: doc
+
+      Multi-turn tool-calling GRPO and multi-teacher OPD on Qwen3 across 2,550 stateful business-database scenarios.
 
    .. grid-item-card:: rStar2
       :link: rstar2

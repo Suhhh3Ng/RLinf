@@ -18,6 +18,12 @@ Agent 训练
 
       结合 RLinf 与 Continue IDE 插件的端到端代码补全在线强化学习流程。
 
+   .. grid-item-card:: EnvScaler
+      :link: ../envscaler
+      :link-type: doc
+
+      在 2,550 个有状态业务数据库工具调用场景上用 GRPO 或多 Teacher OPD 训练 Qwen3。
+
    .. grid-item-card:: rStar2
       :link: ../rstar2
       :link-type: doc
@@ -46,6 +52,7 @@ Agent 训练
 
    AgentLightning <../agentlightning_calc_x>
    Coding Online RL <../coding_online_rl>
+   EnvScaler <../envscaler>
    rStar2 <../rstar2>
    Search-R1 <../searchr1/index>
    WideSeek-R1 <../wideseek_r1/index>
