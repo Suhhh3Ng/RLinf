@@ -24,6 +24,7 @@ from torch.utils.data import Dataset, RandomSampler, SequentialSampler
 from torchdata.stateful_dataloader import StatefulDataLoader
 from tqdm import tqdm
 
+from rlinf.algorithms.distillation.config import build_distillation_plan
 from rlinf.data.schema.reasoning_requests import build_rollout_requests_from_batch
 from rlinf.scheduler import Channel
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
@@ -70,8 +71,12 @@ class ReasoningRunner:
             Union["MegatronCriticInference", "FSDPInference"]
         ] = None,
         critic: Optional["MegatronCritic"] = None,
+        *,
+        teacher_runtime=None,
     ):
         self.cfg = cfg
+        self.distillation_plan = build_distillation_plan(cfg)
+        self.teacher_runtime = teacher_runtime
         self.component_placement = placement
         self.is_pipeline = self.component_placement.is_pipeline
         self.has_dedicated_actor_inference = actor_inference is not None
@@ -136,7 +141,11 @@ class ReasoningRunner:
             self.cfg.algorithm.kl_beta > 0
             or self.cfg.algorithm.get("reinpp_kl_beta", 0) > 0
         )
-        self.recompute_logprobs = self.cfg.algorithm.recompute_logprobs
+        self.recompute_logprobs = self.cfg.algorithm.recompute_logprobs and (
+            not self.distillation_plan.enabled
+            or self.distillation_plan.need_old_logprobs
+            or self.compute_ref_logprobs
+        )
         self.consumed_samples = 0
         self.global_steps = 0
 
@@ -270,24 +279,43 @@ class ReasoningRunner:
         )
         logging.info(f"Setting global step to {self.global_steps}")
 
-        actor_checkpoint_path = os.path.join(self.cfg.runner.resume_dir, "actor")
-        self.actor.load_checkpoint(actor_checkpoint_path).wait()
-
-        if self.critic is not None:
-            critic_checkpoint_path = os.path.join(self.cfg.runner.resume_dir, "critic")
-            self.critic.load_checkpoint(critic_checkpoint_path).wait()
-
         # load data
         dataloader_local_path = os.path.join(self.cfg.runner.resume_dir, "data/data.pt")
         if os.path.exists(dataloader_local_path):
             dataloader_state_dict = torch.load(
                 dataloader_local_path, weights_only=False
             )
+            saved = dataloader_state_dict.pop("distillation_manifest", None)
+            current = (
+                self.teacher_runtime.manifest
+                if self.teacher_runtime is not None
+                else None
+            )
+            if (
+                saved is not None
+                and saved != current
+                or saved is None
+                and len(self.distillation_plan.teacher_keys) > 1
+            ):
+                raise ValueError(
+                    "Checkpoint Teacher identities, routing or placement differ from this run"
+                )
             self.train_dataloader.load_state_dict(dataloader_state_dict)
         else:
+            if len(self.distillation_plan.teacher_keys) > 1:
+                raise ValueError(
+                    "Multi-Teacher resume requires the completed dataloader checkpoint"
+                )
             logging.warning(
                 f"Warning: No dataloader state found at {dataloader_local_path}, will start from scratch"
             )
+
+        actor_checkpoint_path = os.path.join(self.cfg.runner.resume_dir, "actor")
+        self.actor.load_checkpoint(actor_checkpoint_path).wait()
+
+        if self.critic is not None:
+            critic_checkpoint_path = os.path.join(self.cfg.runner.resume_dir, "critic")
+            self.critic.load_checkpoint(critic_checkpoint_path).wait()
 
     def init_workers(self):
         if self.cfg.runner.resume_dir == "auto":
@@ -399,6 +427,10 @@ class ReasoningRunner:
         dataloader_local_path = os.path.join(data_save_path, "data.pt")
         dataloader_tmp_path = f"{dataloader_local_path}.tmp"
         dataloader_state_dict = self.train_dataloader.state_dict()
+        if self.teacher_runtime is not None:
+            dataloader_state_dict["distillation_manifest"] = (
+                self.teacher_runtime.manifest
+            )
         # Publish atomically so an interrupted save cannot leave a truncated
         # data.pt behind, which auto resume reads as a complete checkpoint.
         try:
@@ -429,11 +461,21 @@ class ReasoningRunner:
             group_size=self.cfg.algorithm.group_size,
             split_size=split_size,
             enforce_divisible_batch=False,
+            teacher_keys=self.distillation_plan.teacher_keys,
+            route_field=self.cfg.distillation.get("teacher_key", "data_source")
+            if self.distillation_plan.enabled
+            else "data_source",
         )
         for request in requests:
             self.dataloader_channel.put(request, async_op=True)
 
     def _sync_weights(self):
+        if self.teacher_runtime is not None:
+            endpoints = self.teacher_runtime.endpoints
+            scorer = getattr(self, "agent_loop", self.rollout)
+            scorer.configure_teacher(endpoints, str(self.global_steps)).wait()
+            self.actor.configure_teacher(endpoints, str(self.global_steps)).wait()
+
         if self.has_dedicated_actor_inference:
             self.actor.sync_model_to_inference()
             self.actor_inference.sync_model_from_actor().wait()
@@ -451,6 +493,16 @@ class ReasoningRunner:
         # mirrors the offload condition — pure disaggregated never offloads them.
         if self.component_placement.is_collocated or self.component_placement.is_auto:
             self.rollout.onload_kv_cudagraph().wait()
+
+    def close_teacher_clients(self):
+        """Best-effort cleanup that preserves any original training exception."""
+        if self.teacher_runtime is None:
+            return
+        worker = getattr(self, "agent_loop", self.rollout)
+        try:
+            worker.close_teacher().wait()
+        except Exception:
+            logging.exception("Failed to close Teacher client connections")
 
     def _stop_rollouts(self):
         """Stop rollout engines after the training loop finishes normally.
@@ -498,10 +550,14 @@ class ReasoningRunner:
                     )
 
                     # Rewards
-                    reward_handle: Handle = self.reward.compute_rewards(
-                        input_channel=self.rollout_channel,
-                        output_channel=self.reward_channel,
-                    )
+                    if self.distillation_plan.enabled:
+                        rollout_handle.wait()
+                    reward_handle = None
+                    if self.reward is not None:
+                        reward_handle = self.reward.compute_rewards(
+                            input_channel=self.rollout_channel,
+                            output_channel=self.reward_channel,
+                        )
 
                     if self.recompute_logprobs:
                         # Inference prev/ref logprobs
@@ -605,7 +661,11 @@ class ReasoningRunner:
                     # the rollout worker may still be offloading its engine
                     # after the training result is consumed, and stopping
                     # the rollout engines first would abort that offload.
-                    reward_duration = reward_handle.consume_duration()
+                    reward_duration = (
+                        reward_handle.consume_duration()
+                        if reward_handle is not None
+                        else 0.0
+                    )
                     rollout_duration = rollout_handle.consume_duration()
                     actor_training_duration = actor_handle.consume_duration()
                     if actor_infer_handle is not None:
@@ -667,6 +727,10 @@ class ReasoningRunner:
                 }
 
                 self.metric_logger.log(log_time_metrics, logging_steps)
+                if self.teacher_runtime is not None:
+                    self.metric_logger.log(
+                        self.teacher_runtime.take_metrics(), logging_steps
+                    )
                 self.metric_logger.log(rollout_metrics, logging_steps)
                 for i in range(self.cfg.algorithm.n_minibatches):
                     training_metrics = {}
@@ -681,7 +745,10 @@ class ReasoningRunner:
 
                 logging_metrics = {f"{k}_time": v for k, v in time_metrics.items()}
 
-                if self.cfg.actor.get("calculate_flops", False):
+                if (
+                    self.cfg.actor.get("calculate_flops", False)
+                    and actor_training_metrics is not None
+                ):
                     flops_metrics = self._compute_flops_metrics(
                         time_metrics, actor_rollout_metrics
                     )

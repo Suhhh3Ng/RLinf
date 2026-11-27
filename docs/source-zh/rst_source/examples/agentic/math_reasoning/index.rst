@@ -30,6 +30,12 @@
 
       基于 FSDP 与 SGLang 的多模态视觉语言模型 GRPO 训练，面向 Geo3K 几何推理任务。
 
+   .. grid-item-card:: LLM On-Policy 蒸馏（OPD）
+      :link: opd
+      :link-type: doc
+
+      使用冻结 Teacher 对 Student 自生成推理轨迹打分，执行同步 on-policy 蒸馏训练。
+
 .. toctree::
    :hidden:
    :maxdepth: 1
@@ -37,4 +43,5 @@
    Moonlight-16B（MoE GRPO） <moonlight>
    Qwen2.5 数学推理（GRPO） <reasoning>
    Qwen2.5 数学推理（PPO） <reasoning_ppo>
+   LLM On-Policy 蒸馏（OPD） <opd>
    Qwen3-VL 视觉推理（Geo3K） <../qwen3_vl_geo3k>

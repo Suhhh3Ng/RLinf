@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import importlib.util
 import inspect
@@ -24,6 +25,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import unittest
 from contextlib import nullcontext
 from datetime import timedelta
 from pathlib import Path
@@ -969,6 +971,7 @@ def _saving_runner(tmp_path: Path) -> _StubRunner:
     runner.global_steps = 8
     runner.actor = _Actor()
     runner.train_dataloader = _Dataloader()
+    runner.teacher_runtime = None
     return runner
 
 
@@ -1023,6 +1026,29 @@ def test_dataloader_state_is_published_atomically(tmp_path, monkeypatch):
     assert final_path.read_bytes() == b"complete"
     assert not Path(f"{final_path}.tmp").exists()
     assert runner._is_complete_checkpoint(str(checkpoint))
+
+
+def test_multi_teacher_checkpoint_checks_model_identity(tmp_path):
+    runner = _saving_runner(tmp_path)
+    runner.teacher_runtime = SimpleNamespace(
+        manifest={"models": {"math": "a", "code": "b"}}
+    )
+    runner.distillation_plan = SimpleNamespace(teacher_keys=("code", "math"))
+    ReasoningRunner._save_checkpoint(runner)
+    runner.cfg.runner.resume_dir = str(
+        tmp_path / "experiment/checkpoints/global_step_8"
+    )
+    runner.reward = None
+    runner.has_dedicated_actor_inference = False
+    runner.actor.init_worker = _ImmediateHandle
+    runner.actor.load_checkpoint = lambda path: _ImmediateHandle()
+    loaded = []
+    runner.train_dataloader.load_state_dict = loaded.append
+    ReasoningRunner.init_actor_critic_workers(runner)
+    assert loaded == [{"offset": 3}]
+    runner.teacher_runtime.manifest["models"]["math"] = "changed"
+    with pytest.raises(ValueError, match="Teacher identities"):
+        ReasoningRunner.init_actor_critic_workers(runner)
 
 
 def test_interrupted_dataloader_save_does_not_publish_completion(tmp_path, monkeypatch):
@@ -2154,3 +2180,92 @@ def test_dynamic_rollout_metrics_allow_empty_dp_rank(tmp_path, empty_rank):
         nprocs=2,
         join=True,
     )
+
+
+class TestInferenceHTTPClient(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        from aiohttp import web
+
+        from rlinf.utils.http_client import InferenceHTTPClient
+
+        self.requests = []
+
+        async def generate(http_request):
+            self.requests.append(await http_request.json())
+            return web.json_response({"output_ids": [2]})
+
+        app = web.Application()
+        app.router.add_post("/generate", generate)
+        runner = web.AppRunner(app)
+        await runner.setup()
+        self.addAsyncCleanup(runner.cleanup)
+        await web.TCPSite(runner, "127.0.0.1", 0).start()
+        self.client = InferenceHTTPClient(f"http://127.0.0.1:{runner.addresses[0][1]}")
+        self.addAsyncCleanup(self.client.aclose)
+
+    async def test_sync_and_async_generation_forward_top_logprobs(self):
+        for asynchronous in (False, True):
+            for topk in (0, 2, [0, 2]):
+                with self.subTest(asynchronous=asynchronous, topk=topk):
+                    batched = isinstance(topk, list)
+                    body = {
+                        "input_ids": [[1], [3]] if batched else [1],
+                        "sampling_params": {"max_new_tokens": 1},
+                        "return_logprob": [False, True] if batched else bool(topk),
+                        "top_logprobs_num": topk,
+                        "image_data": ["image"],
+                    }
+                    if asynchronous:
+                        result = await self.client.async_generate(**body)
+                    else:
+                        result = await asyncio.to_thread(self.client.generate, **body)
+                    self.assertEqual(result, {"output_ids": [2]})
+                    self.assertEqual(self.requests[-1], body)
+
+    async def test_existing_positional_image_argument_keeps_default_topk(self):
+        args = ("prompt", None, {"max_new_tokens": 1}, False, ["image"])
+        for asynchronous in (False, True):
+            with self.subTest(asynchronous=asynchronous):
+                if asynchronous:
+                    await self.client.async_generate(*args)
+                else:
+                    await asyncio.to_thread(self.client.generate, *args)
+                self.assertEqual(
+                    self.requests[-1],
+                    {
+                        "text": "prompt",
+                        "sampling_params": {"max_new_tokens": 1},
+                        "return_logprob": False,
+                        "image_data": ["image"],
+                        "top_logprobs_num": 0,
+                    },
+                )
+
+    async def test_sglang_server_backend_uses_real_http_client(self):
+        try:
+            from rlinf.workers.rollout.sglang.backends import SGLangServerBackend
+        except ImportError:
+            self.skipTest("SGLang is required")
+
+        backend = object.__new__(SGLangServerBackend)
+        backend._client = self.client
+        for topk in (0, 2):
+            with self.subTest(topk=topk):
+                options = {} if topk == 0 else {"top_logprobs_num": topk}
+                result = await backend.async_generate(
+                    input_ids=[1],
+                    sampling_params={"max_new_tokens": 1},
+                    return_logprob=bool(topk),
+                    image_data=None,
+                    **options,
+                )
+                self.assertEqual(result, {"output_ids": [2]})
+                self.assertEqual(
+                    self.requests[-1],
+                    {
+                        "input_ids": [1],
+                        "sampling_params": {"max_new_tokens": 1},
+                        "return_logprob": bool(topk),
+                        "top_logprobs_num": topk,
+                    },
+                )

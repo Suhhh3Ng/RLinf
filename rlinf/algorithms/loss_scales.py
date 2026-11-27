@@ -53,7 +53,11 @@ def group_scale(context: dict, batch: DynamicActorBatch) -> DynamicActorBatch:
     # Convert the local dynamic-turn count back to the effective global batch
     # normalization used by the actor update.
     group_scale = num_sequence * dp_world_size / context["actor_global_batch_size"]
-    batch["advantages"] = [row * group_scale for row in batch["advantages"]]
+    context["distillation_group_scale"] = group_scale
+    if "advantages" in batch:
+        batch["advantages"] = [row * group_scale for row in batch["advantages"]]
+    else:
+        batch["loss_scales"] = [row * group_scale for row in batch["loss_scales"]]
     return batch
 
 
@@ -203,6 +207,11 @@ def restore_source_dp_normalization(
     ).to(device)
     torch.distributed.all_reduce(counts, group=dp_group)
     ratios = counts.cpu()[sources].float() / len(sources)
-    batch["advantages"] = [
-        row * ratio for row, ratio in zip(batch["advantages"], ratios)
-    ]
+    if "advantages" in batch:
+        batch["advantages"] = [
+            row * ratio for row, ratio in zip(batch["advantages"], ratios)
+        ]
+    elif "distillation_loss_scales" in batch:
+        batch["distillation_loss_scales"] = [
+            row * ratio for row, ratio in zip(batch["distillation_loss_scales"], ratios)
+        ]

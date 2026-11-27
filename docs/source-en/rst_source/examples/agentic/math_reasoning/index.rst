@@ -30,6 +30,12 @@ Train language and vision-language models on single-turn math and multimodal rea
 
       Vision-language GRPO training on geometric reasoning (Geo3K) with FSDP and SGLang.
 
+   .. grid-item-card:: LLM On-Policy Distillation (OPD)
+      :link: opd
+      :link-type: doc
+
+      Synchronous on-policy distillation on Student-generated reasoning trajectories using frozen Teachers.
+
 .. toctree::
    :hidden:
    :maxdepth: 1
@@ -37,4 +43,5 @@ Train language and vision-language models on single-turn math and multimodal rea
    Moonlight-16B (MoE GRPO) <moonlight>
    Qwen2.5 Math (GRPO) <reasoning>
    Qwen2.5 Math (PPO) <reasoning_ppo>
+   LLM On-Policy Distillation (OPD) <opd>
    Qwen3-VL Visual Reasoning (Geo3K) <../qwen3_vl_geo3k>

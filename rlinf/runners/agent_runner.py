@@ -57,6 +57,8 @@ class AgentRunner(ReasoningRunner):
         tool_workers: dict[ToolWorker, ToolWorkerInfo] = {},
         solid_rollouts: dict[str, Union["SGLangWorker", "VLLMWorker"]] = {},
         critic: MAMegatronCritic | None = None,
+        *,
+        teacher_runtime=None,
     ):
         super().__init__(
             cfg,
@@ -68,6 +70,7 @@ class AgentRunner(ReasoningRunner):
             actor,
             reward,
             critic=critic,
+            teacher_runtime=teacher_runtime,
         )
         all_tool_calls = list(
             itertools.chain(
@@ -306,6 +309,10 @@ class AgentRunner(ReasoningRunner):
 
                     self.metric_logger.log(agent_metrics, logging_steps)
                     self.metric_logger.log(log_time_metrics, logging_steps)
+                    if self.teacher_runtime is not None:
+                        self.metric_logger.log(
+                            self.teacher_runtime.take_metrics(), logging_steps
+                        )
                     if actor_rollout_metrics is not None:
                         rollout_metrics = {
                             f"rollout/{k}": v for k, v in actor_rollout_metrics.items()

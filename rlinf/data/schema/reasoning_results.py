@@ -16,11 +16,13 @@
 
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Callable, Optional, Union
+from uuid import NAMESPACE_OID, uuid5
 
 import torch
 from omegaconf import DictConfig
 
 from rlinf.data.schema.actor_batch import DynamicActorBatch, TokenRows
+from rlinf.data.schema.distillation import TeacherTargets, teacher_targets_to_batch
 from rlinf.scheduler import Worker
 from rlinf.utils.data_iter_utils import (
     get_iterator_k_split,
@@ -41,6 +43,8 @@ from rlinf.data.schema.reasoning_requests import SeqGroupInfo, get_batch_size
 class RolloutResult:
     """Container for reasoning rollout sequences and training metadata."""
 
+    teacher_targets: list[TeacherTargets] | None = None
+    teacher_requests: list | None = None
     num_sequence: int
     group_size: int
     prompt_lengths: list[int]
@@ -245,7 +249,7 @@ class RolloutResult:
 
     @classmethod
     def from_sglang_seq_group(cls, seq_group: SeqGroupInfo, return_logprobs: bool):
-        return cls.from_sglang_results(
+        result = cls.from_sglang_results(
             seq_group.results,
             seq_group.group_size,
             [seq_group.input_ids] * seq_group.group_size,
@@ -255,15 +259,23 @@ class RolloutResult:
             return_logprobs=return_logprobs,
         )
 
+        result.teacher_targets = seq_group.teacher_targets
+        result.teacher_requests = seq_group.teacher_requests
+        return result
+
     @classmethod
     def from_vllm_seq_group(cls, seq_group: SeqGroupInfo, return_logprobs: bool):
-        return cls.from_vllm_results(
+        result = cls.from_vllm_results(
             seq_group.group_size,
             seq_group.results,
             answers=[seq_group.answer] * seq_group.group_size,
             multi_modal_inputs=[seq_group.multi_modal_inputs] * seq_group.group_size,
             return_logprobs=return_logprobs,
         )
+
+        result.teacher_targets = seq_group.teacher_targets
+        result.teacher_requests = seq_group.teacher_requests
+        return result
 
     @staticmethod
     def merge_result_list(
@@ -282,6 +294,22 @@ class RolloutResult:
             is_end=[],
         )
 
+        request_presence = [res.teacher_requests is not None for res in rollout_results]
+        if any(request_presence) and not all(request_presence):
+            raise ValueError(
+                "Cannot merge pending Student top-k requests with other rollout modes"
+            )
+        if all(request_presence):
+            merged_result.teacher_requests = [
+                request for res in rollout_results for request in res.teacher_requests
+            ]
+        presence = [res.teacher_targets is not None for res in rollout_results]
+        if any(presence) and not all(presence):
+            raise ValueError("Cannot merge scored and unscored rollout results")
+        if all(presence):
+            merged_result.teacher_targets = [
+                target for res in rollout_results for target in res.teacher_targets
+            ]
         for res in rollout_results:
             merged_result.prompt_lengths.extend(res.prompt_lengths)
             merged_result.prompt_ids.extend(res.prompt_ids)
@@ -468,6 +496,16 @@ class RolloutResult:
         # Create split RolloutResult objects
         for i in range(num_groups):
             split_result = RolloutResult(
+                teacher_requests=rollout_result.teacher_requests[
+                    i * group_size : (i + 1) * group_size
+                ]
+                if rollout_result.teacher_requests is not None
+                else None,
+                teacher_targets=rollout_result.teacher_targets[
+                    i * group_size : (i + 1) * group_size
+                ]
+                if rollout_result.teacher_targets is not None
+                else None,
                 num_sequence=group_size,
                 group_size=group_size,
                 prompt_lengths=prompt_lengths_split[i],
@@ -603,6 +641,18 @@ class RolloutResult:
                 batch["rewards"] = torch.zeros(0, dtype=torch.float32).cuda()
             if self.rollout_logprobs is not None:
                 batch["rollout_logprobs"] = torch.zeros(0, dtype=torch.float32).cuda()
+            if self.teacher_requests is not None:
+                batch["teacher_requests"] = self.teacher_requests
+            if self.teacher_targets is not None:
+                # Empty ranks are coordinated before any target tensors are consumed.
+                batch["teacher_index"] = torch.empty(0, dtype=torch.long)
+                batch["teacher_logprobs"] = torch.zeros((0, max_response_len, 0))
+                batch["teacher_token_ids"] = torch.zeros(
+                    (0, max_response_len, 0), dtype=torch.long
+                )
+                batch["teacher_valid_mask"] = torch.zeros(
+                    (0, max_response_len), dtype=torch.bool
+                )
             return batch
 
         prompt_lengths = torch.tensor(self.prompt_lengths)
@@ -693,6 +743,18 @@ class RolloutResult:
             )
         if self.ref_logprobs is not None:
             batch["ref_logprobs"] = self.ref_logprobs.to(Worker.torch_device_type)
+        if self.teacher_requests is not None:
+            batch["teacher_requests"] = self.teacher_requests
+        if self.teacher_targets is not None:
+            batch.update(
+                teacher_targets_to_batch(
+                    self.teacher_targets,
+                    self.prompt_lengths,
+                    self.response_lengths,
+                    max_response_len,
+                    response_only=True,
+                )
+            )
         return batch
 
     @staticmethod
@@ -702,6 +764,9 @@ class RolloutResult:
         merged_batch = {}
         if len(batches) == 0:
             return merged_batch
+        nonempty_batches = [batch for batch in batches if batch["input_ids"].numel()]
+        if nonempty_batches:
+            batches = nonempty_batches
         if len(batches) == 1:
             return batches[0]
         assert all(batch.keys() == batches[0].keys() for batch in batches[1:]), (
@@ -760,6 +825,8 @@ class RolloutResult:
             "response_texts",
             "rollout_logprobs",
             "response_mask",
+            "teacher_targets",
+            "teacher_requests",
         ]
         for k in list_fields:
             v = getattr(rollout_result, k)
@@ -813,6 +880,8 @@ class RolloutResult:
                 image_data=fields_split["image_data"][i],
                 multi_modal_inputs=fields_split["multi_modal_inputs"][i],
                 response_mask=fields_split["response_mask"][i],
+                teacher_targets=fields_split["teacher_targets"][i],
+                teacher_requests=fields_split["teacher_requests"][i],
                 rollout_logprobs=fields_split["rollout_logprobs"][i],
                 recomputed_logprobs=fields_split["recomputed_logprobs"][i],
                 ref_logprobs=fields_split["ref_logprobs"][i],
@@ -900,6 +969,8 @@ class DynamicRolloutResult:
     Both Megatron and FSDP consume the same DynamicActorBatch conversion.
     """
 
+    teacher_targets: list[TeacherTargets] | None = None
+    teacher_requests: list | None = None
     num_sequence: int
     group_size: int
 
@@ -1017,22 +1088,51 @@ class DynamicRolloutResult:
                 batch[key] = [
                     row[:n].detach().cpu().clone() for row, n in zip(values, lengths)
                 ]
+        if self.teacher_requests is not None:
+            batch["teacher_requests"] = self.teacher_requests
+        if self.teacher_targets is not None:
+            # idx_to_traj is local to a prompt group and can repeat after merging results.
+            # Keep a stable sample identity for packing after subsequent DP reordering.
+            if any(t.context is not None for t in self.teacher_targets):
+                if any(t.context is None for t in self.teacher_targets):
+                    raise ValueError("Expected sample contexts for every scored turn")
+                batch["teacher_sample_id"] = torch.tensor(
+                    [
+                        list(uuid5(NAMESPACE_OID, t.context.sample_id).bytes)
+                        for t in self.teacher_targets
+                    ],
+                    dtype=torch.uint8,
+                )
+            batch.update(
+                teacher_targets_to_batch(
+                    self.teacher_targets,
+                    self.prompt_lengths,
+                    self.response_lengths,
+                    None,
+                    response_only=False,
+                )
+            )
         return batch
 
     @staticmethod
     def materialize_actor_batch(
-        batch: dict, seq_length: int, pad_token: int, device: torch.device | str = "cpu"
+        batch: dict,
+        seq_length: int,
+        pad_token: int,
+        device: torch.device | str = "cpu",
+        cpu_keys: tuple[str, ...] = (),
     ) -> dict:
         """Pad one microbatch for the existing loss contract."""
         result = {}
         for key, value in batch.items():
+            target_device = "cpu" if key in cpu_keys else device
             if isinstance(value, list) and value and torch.is_tensor(value[0]):
                 padded = batch_pad_to_fixed_len(
                     value, seq_length, pad_token if key == "input_ids" else 0
                 )
-                result[key] = padded.to(device)
+                result[key] = padded.to(target_device)
             elif torch.is_tensor(value):
-                result[key] = value.to(device)
+                result[key] = value.to(target_device)
             else:
                 result[key] = value
         return result
@@ -1128,10 +1228,21 @@ class DynamicRolloutResult:
 
         # calculate pack map
         traj_to_idx = {}
+        teacher_indices = (
+            batch["teacher_index"].tolist() if "teacher_index" in batch else None
+        )
+        sample_ids = (
+            batch["teacher_sample_id"].tolist()
+            if "teacher_sample_id" in batch
+            else None
+        )
         for idx, traj in enumerate(batch["idx_to_traj"]):
-            if traj not in traj_to_idx:
-                traj_to_idx[traj] = []
-            traj_to_idx[traj].append(idx)
+            identity = (
+                traj,
+                teacher_indices[idx] if teacher_indices else None,
+                bytes(sample_ids[idx]) if sample_ids else None,
+            )
+            traj_to_idx.setdefault(identity, []).append(idx)
 
         prompt_lengths = batch["prompt_lengths"].tolist()
         response_lengths = batch["response_lengths"].tolist()
@@ -1164,6 +1275,21 @@ class DynamicRolloutResult:
                         break
 
         num_sequence = len(batch["idx_to_traj"])
+        reduction = context.get("loss_agg_func", "token-mean")
+        if "distillation_loss_scales" in batch:
+            batch = dict(batch)
+            if isinstance(batch["response_mask"], list):
+                counts = [
+                    (r & t.to(r.device)).any().long()
+                    for r, t in zip(batch["response_mask"], batch["teacher_valid_mask"])
+                ]
+                batch["distillation_sequence_counts"] = torch.stack(counts)
+            else:
+                valid = batch["response_mask"] & batch["teacher_valid_mask"].to(
+                    batch["response_mask"].device
+                )
+                # Keep the original turn denominator through packing and DP balancing.
+                batch["distillation_sequence_counts"] = valid.any(-1).long()
         new_idx_to_traj = []
         split_params: dict[str, Union[torch.Tensor, list]] = {}
         tensor_keys = [
@@ -1182,20 +1308,17 @@ class DynamicRolloutResult:
             "values",
             "returns",
             "loss_scales",
+            "distillation_loss_scales",
+            "distillation_sequence_counts",
+            "teacher_logprobs",
+            "teacher_token_ids",
+            "teacher_valid_mask",
+            "teacher_index",
+            "teacher_sample_id",
             *(k for k in batch.keys() if k.startswith("extra:")),
         ]
-        token_keys = {
-            "input_ids",
-            "attention_mask",
-            "response_mask",
-            "position_ids",
-            "recomputed_logprobs",
-            "rollout_logprobs",
-            "ref_logprobs",
-            "advantages",
-            "values",
-            "returns",
-            "loss_scales",
+        ragged_keys = {
+            k for k, v in batch.items() if k in tensor_keys and isinstance(v, list)
         }
         custom_keys = [
             "idx_to_traj",
@@ -1204,7 +1327,7 @@ class DynamicRolloutResult:
             if k in tensor_keys:
                 split_params[k] = (
                     [row.clone().unsqueeze(0) for row in v]
-                    if k in token_keys
+                    if k in ragged_keys
                     else list(torch.chunk(v.clone(), num_sequence, dim=0))
                 )
             else:
@@ -1214,7 +1337,8 @@ class DynamicRolloutResult:
         for suffix, prefixes in pack_map.items():
             idxes = [*prefixes, suffix]
             assert len(idxes) >= 2
-            assert len({split_params["rewards"][idx].item() for idx in idxes}) == 1
+            if "rewards" in split_params:
+                assert len({split_params["rewards"][idx].item() for idx in idxes}) == 1
 
             target_length = split_params["input_ids"][suffix].shape[1]
             for key in (
@@ -1225,6 +1349,10 @@ class DynamicRolloutResult:
                 "values",
                 "returns",
                 "loss_scales",
+                "distillation_loss_scales",
+                "teacher_logprobs",
+                "teacher_token_ids",
+                "teacher_valid_mask",
             ):
                 if key in split_params:
                     rows = batch_pad_to_fixed_len(
@@ -1253,6 +1381,44 @@ class DynamicRolloutResult:
                 ]
                 split_params[key][suffix] = torch.stack(value).sum(dim=0)
 
+            if "distillation_loss_scales" in split_params:
+                masks = [
+                    split_params["response_mask"][idx]
+                    & split_params["teacher_valid_mask"][idx].to(
+                        split_params["response_mask"][idx].device
+                    )
+                    for idx in idxes
+                ]
+                counts = [mask.sum().item() for mask in masks]
+                scales = [
+                    split_params["distillation_loss_scales"][idx].masked_fill(
+                        ~masks[i], 0
+                    )
+                    * (
+                        sum(counts) / max(counts[i], 1)
+                        if reduction == "seq-mean-token-mean"
+                        else 1
+                    )
+                    for i, idx in enumerate(idxes)
+                ]
+                split_params["distillation_loss_scales"][suffix] = torch.stack(
+                    scales
+                ).sum(dim=0)
+                split_params["distillation_sequence_counts"][suffix] = torch.stack(
+                    [split_params["distillation_sequence_counts"][idx] for idx in idxes]
+                ).sum(dim=0)
+
+            for key in ("teacher_logprobs", "teacher_token_ids", "teacher_valid_mask"):
+                if key not in split_params:
+                    continue
+                merged = torch.zeros_like(split_params[key][suffix])
+                for idx in idxes:
+                    span = split_params["response_mask"][idx].to(merged.device)
+                    if merged.ndim == 3:
+                        span = span.unsqueeze(-1)
+                    merged = torch.where(span, split_params[key][idx], merged)
+                split_params[key][suffix] = merged
+
             # Re-scale loss_scales to preserve total per-turn contribution.
             if "loss_scales" in split_params:
                 masked_counts = [
@@ -1263,7 +1429,7 @@ class DynamicRolloutResult:
                     split_params["loss_scales"][idx].masked_fill(
                         ~split_params["response_mask"][idx], 0
                     )
-                    * (masked_count_all / masked_counts[i])
+                    * (masked_count_all / max(masked_counts[i], 1))
                     for i, idx in enumerate(idxes)
                 ]
                 split_params["loss_scales"][suffix] = torch.stack(value).sum(dim=0)
@@ -1298,7 +1464,7 @@ class DynamicRolloutResult:
             assert k in tensor_keys, k
             packed_batch[k] = (
                 [row.squeeze(0) for row in v]
-                if k in token_keys
+                if k in ragged_keys
                 else torch.cat(v, dim=0)
             )
         packed_batch["idx_to_traj"] = new_idx_to_traj
@@ -1306,9 +1472,12 @@ class DynamicRolloutResult:
         folding_scale = context.get("folding_scale", [])
         if "group_level" in folding_scale:
             ratio = num_sequence_after / num_sequence
-            packed_batch["loss_scales"] = [
-                row * ratio for row in packed_batch["loss_scales"]
-            ]
+            if isinstance(packed_batch["loss_scales"], list):
+                packed_batch["loss_scales"] = [
+                    row * ratio for row in packed_batch["loss_scales"]
+                ]
+            else:
+                packed_batch["loss_scales"] *= ratio
 
         return packed_batch
 
@@ -1373,6 +1542,22 @@ class DynamicRolloutResult:
             ),
         )
 
+        request_presence = [res.teacher_requests is not None for res in rollout_results]
+        if any(request_presence) and not all(request_presence):
+            raise ValueError(
+                "Cannot merge pending Student top-k requests with other rollout modes"
+            )
+        if all(request_presence):
+            merged_result.teacher_requests = [
+                request for res in rollout_results for request in res.teacher_requests
+            ]
+        presence = [res.teacher_targets is not None for res in rollout_results]
+        if any(presence) and not all(presence):
+            raise ValueError("Cannot merge scored and unscored rollout results")
+        if all(presence):
+            merged_result.teacher_targets = [
+                target for res in rollout_results for target in res.teacher_targets
+            ]
         for res in rollout_results:
             # Merge required list fields (size: num_sequence)
             merged_result.idx_to_traj.extend(res.idx_to_traj)
@@ -1468,7 +1653,11 @@ class DynamicRolloutResult:
             split_prompt_lengths = rollout_result.prompt_lengths[start_idx:end_idx]
             split_response_lengths = rollout_result.response_lengths[start_idx:end_idx]
             split_is_end = rollout_result.is_end[start_idx:end_idx]
-            split_rewards = rollout_result.rewards[start_idx:end_idx]
+            split_rewards = (
+                rollout_result.rewards[start_idx:end_idx]
+                if rollout_result.rewards is not None
+                else None
+            )
             if rollout_result.rollout_logprobs is not None:
                 split_rollout_logprobs = rollout_result.rollout_logprobs[
                     start_idx:end_idx
@@ -1492,6 +1681,12 @@ class DynamicRolloutResult:
 
             # construct the split DynamicRolloutResult
             split_result = DynamicRolloutResult(
+                teacher_requests=rollout_result.teacher_requests[start_idx:end_idx]
+                if rollout_result.teacher_requests is not None
+                else None,
+                teacher_targets=rollout_result.teacher_targets[start_idx:end_idx]
+                if rollout_result.teacher_targets is not None
+                else None,
                 num_sequence=split_size,
                 group_size=rollout_result.group_size,
                 idx_to_traj=split_idx_to_traj,

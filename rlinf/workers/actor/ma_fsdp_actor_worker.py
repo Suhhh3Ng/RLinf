@@ -18,6 +18,11 @@ import torch
 from omegaconf import DictConfig
 
 import rlinf.algorithms  # noqa: F401
+from rlinf.algorithms.distillation.losses import (
+    DistillationReductionContext,
+    combine_distillation_and_task_loss,
+    compute_distillation_loss,
+)
 from rlinf.algorithms.loss_scales import restore_source_dp_normalization
 from rlinf.algorithms.registry import (
     calculate_adv_and_returns,
@@ -25,6 +30,7 @@ from rlinf.algorithms.registry import (
     policy_loss,
 )
 from rlinf.algorithms.utils import (
+    apply_importance_sampling_correction,
     kl_penalty,
 )
 from rlinf.data.schema.actor_batch import (
@@ -59,6 +65,7 @@ from rlinf.utils.utils import (
     cpu_dict,
     cpu_weight_swap,
 )
+from rlinf.workers.actor.distillation import distillation_model_forward
 from rlinf.workers.actor.fsdp_actor_worker import (
     FSDPActor,
 )
@@ -158,6 +165,8 @@ class MAFSDPActor(FSDPActor):
         self,
         m_batch: DynamicActorBatch,
         calculate_entropy: bool = False,
+        *,
+        distillation: bool = False,
     ) -> TokenRows | tuple[TokenRows, TokenRows]:
         """Return probabilities and optional entropy aligned with each token row."""
         device = self.torch_platform.current_device()
@@ -187,14 +196,43 @@ class MAFSDPActor(FSDPActor):
             attention_mask = batch_pad_to_fixed_len(
                 [torch.ones_like(row, dtype=torch.bool) for row in rows], width, 0
             )
-        with self.amp_context:
-            outputs = self.model(
-                input_ids=input_ids,
-                attention_mask=attention_mask,
-                position_ids=position_ids,
-                use_cache=False,
-                **multi_modal_inputs,
+        model_inputs = dict(
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            use_cache=False,
+            **multi_modal_inputs,
+        )
+        if distillation:
+            seq_width = self.cfg.actor.model.encoder_seq_length
+            dense_batch = DynamicRolloutResult.materialize_actor_batch(
+                {
+                    key: m_batch[key]
+                    for key in (
+                        "input_ids",
+                        "response_mask",
+                        "teacher_valid_mask",
+                        "teacher_token_ids",
+                        "teacher_logprobs",
+                    )
+                    if key in m_batch
+                },
+                seq_width,
+                self.tokenizer.eos_token_id,
+                device,
+                cpu_keys=("teacher_logprobs",),
             )
+            return distillation_model_forward(
+                self,
+                model_inputs,
+                dense_batch,
+                packed=self.enable_dynamic_batch_size,
+                starts=idx_starts,
+                ends=idx_ends,
+                response_only=False,
+            )
+        with self.amp_context:
+            outputs = self.model(**model_inputs)
         logits = outputs.logits
         logits = logits / self.cfg.algorithm.sampling_params.temperature
         if self.enable_dynamic_batch_size:
@@ -309,17 +347,24 @@ class MAFSDPActor(FSDPActor):
             self.model,
             is_last_micro_batch=(idx + 1) == micro_batch_cnt,
         )
-        # batch for forward
-        logprobs, entropy = self.forward_batch(m_batch, True)
-
         width = self.cfg.actor.model.encoder_seq_length
-        outputs = DynamicRolloutResult.materialize_actor_batch(
-            {"logprobs": logprobs, "entropy": entropy},
-            width,
-            0,
-            self.torch_platform.current_device(),
-        )
-        logprobs, entropy = outputs["logprobs"], outputs["entropy"]
+        device = self.torch_platform.current_device()
+        distillation_forward = None
+        if self.distillation_plan.enabled:
+            distillation_forward = self.forward_training_batch(m_batch)
+            logprobs, entropy = (
+                distillation_forward.logprobs,
+                distillation_forward.entropy,
+            )
+        else:
+            logprobs, entropy = self.forward_batch(m_batch, True)
+            outputs = DynamicRolloutResult.materialize_actor_batch(
+                {"logprobs": logprobs, "entropy": entropy},
+                width,
+                0,
+                device,
+            )
+            logprobs, entropy = outputs["logprobs"], outputs["entropy"]
         m_batch = DynamicRolloutResult.materialize_actor_batch(
             {
                 key: value
@@ -331,46 +376,113 @@ class MAFSDPActor(FSDPActor):
                     "ref_logprobs",
                     "advantages",
                     "loss_scales",
+                    "distillation_loss_scales",
+                    "distillation_sequence_counts",
                     "response_mask",
+                    "teacher_valid_mask",
+                    "teacher_logprobs",
+                    "teacher_index",
                 )
             },
             width,
             0,
-            self.torch_platform.current_device(),
+            device,
+            cpu_keys=(
+                ()
+                if self.distillation_plan.enabled
+                and self.distillation_plan.target_format == "sampled"
+                else ("teacher_logprobs",)
+            ),
         )
-        # batch for backward
-        old_logprobs = m_batch.get("recomputed_logprobs")
-        if old_logprobs is None:
-            old_logprobs = m_batch["rollout_logprobs"]
-        advantages = m_batch["advantages"] * m_batch["loss_scales"]
-        ref_logprobs = None
-        if "ref_logprobs" in m_batch:
-            ref_logprobs = m_batch["ref_logprobs"]
 
         loss_mask = self.get_response_loss_mask(m_batch)
+        ref_logprobs = m_batch.get("ref_logprobs")
+        loss = None
+        mbs_metrics_data = {}
+        if (
+            not self.distillation_plan.enabled
+            or self.distillation_plan.need_task_advantages
+        ):
+            # batch for backward
+            old_logprobs = m_batch.get("recomputed_logprobs")
+            if old_logprobs is None:
+                old_logprobs = m_batch["rollout_logprobs"]
+            advantages = m_batch["advantages"] * m_batch["loss_scales"]
+            ref_logprobs = None
+            if "ref_logprobs" in m_batch:
+                ref_logprobs = m_batch["ref_logprobs"]
 
-        clip_ratio = self.cfg.algorithm.ratio_clip_eps
-        clip_ratio_low = self.cfg.algorithm.get("clip_ratio_low", None)
-        clip_ratio_high = self.cfg.algorithm.get("clip_ratio_high", None)
-        clip_ratio_low = clip_ratio_low if clip_ratio_low is not None else clip_ratio
-        clip_ratio_high = clip_ratio_high if clip_ratio_high is not None else clip_ratio
-        clip_ratio_c = self.cfg.algorithm.get("clip_ratio_c", 3.0)
+            loss_mask = self.get_response_loss_mask(m_batch)
 
-        loss, mbs_metrics_data = policy_loss(
-            task_type=self.task_type,
-            loss_type=self.cfg.algorithm.loss_type,
-            loss_agg_func=self.loss_agg_func,
-            logprobs=logprobs,
-            old_logprobs=old_logprobs,
-            advantages=advantages,
-            clip_ratio_c=clip_ratio_c,
-            clip_ratio_low=clip_ratio_low,
-            clip_ratio_high=clip_ratio_high,
-            loss_mask=loss_mask,
-            clip_log_ratio_min=self.cfg.algorithm.get("clip_log_ratio_min", None),
-            clip_log_ratio_max=self.cfg.algorithm.get("clip_log_ratio_max", None),
-            fast_path_zero_loss_mask=True,
-        )
+            clip_ratio = self.cfg.algorithm.ratio_clip_eps
+            clip_ratio_low = self.cfg.algorithm.get("clip_ratio_low", None)
+            clip_ratio_high = self.cfg.algorithm.get("clip_ratio_high", None)
+            clip_ratio_low = (
+                clip_ratio_low if clip_ratio_low is not None else clip_ratio
+            )
+            clip_ratio_high = (
+                clip_ratio_high if clip_ratio_high is not None else clip_ratio
+            )
+            clip_ratio_c = self.cfg.algorithm.get("clip_ratio_c", 3.0)
+
+            loss, mbs_metrics_data = policy_loss(
+                task_type=self.task_type,
+                loss_type=self.cfg.algorithm.loss_type,
+                loss_agg_func=self.loss_agg_func,
+                logprobs=logprobs,
+                old_logprobs=old_logprobs,
+                advantages=advantages,
+                clip_ratio_c=clip_ratio_c,
+                clip_ratio_low=clip_ratio_low,
+                clip_ratio_high=clip_ratio_high,
+                loss_mask=loss_mask,
+                clip_log_ratio_min=self.cfg.algorithm.get("clip_log_ratio_min", None),
+                clip_log_ratio_max=self.cfg.algorithm.get("clip_log_ratio_max", None),
+                fast_path_zero_loss_mask=True,
+            )
+
+        if self.distillation_plan.enabled:
+            aligned_batch = dict(m_batch)
+            if self.distillation_plan.use_policy_gradient and self.cfg.algorithm.get(
+                "importance_sampling_fix", False
+            ):
+                old = m_batch["recomputed_logprobs"]
+                weights, _, _ = apply_importance_sampling_correction(
+                    torch.ones_like(old),
+                    old,
+                    m_batch["rollout_logprobs"],
+                    self.cfg.algorithm.importance_sampling_clip,
+                )
+                aligned_batch["rollout_is_weights"] = weights
+
+            aligned_batch["response_mask"] = loss_mask
+            aligned_batch["teacher_valid_mask"] = m_batch["teacher_valid_mask"].to(
+                loss_mask.device
+            )
+            # Sampled targets are small; full targets were consumed in token chunks.
+            if self.distillation_plan.target_format == "sampled":
+                aligned_batch["teacher_logprobs"] = m_batch["teacher_logprobs"].to(
+                    loss_mask.device
+                )
+            distill_loss, distill_metrics = compute_distillation_loss(
+                distillation_forward,
+                aligned_batch,
+                plan=self.distillation_plan,
+                config=self.distillation_loss_config,
+                reduction=DistillationReductionContext(
+                    self._distillation_denominator,
+                    mode=self.cfg.algorithm.loss_agg_func,
+                    dp_size=self._world_size,
+                    gradient_divisor=self.gradient_accumulation,
+                ),
+            )
+            loss = combine_distillation_and_task_loss(
+                loss,
+                distill_loss,
+                use_task_rewards=self.distillation_plan.need_task_rewards,
+                coefficient=self.distillation_loss_config.distillation_loss_coef,
+            )
+            mbs_metrics_data.update(distill_metrics)
 
         entropy_loss = torch.tensor(0.0, device=self.torch_platform.current_device())
         if self.calculate_entropy:
@@ -437,25 +549,37 @@ class MAFSDPActor(FSDPActor):
 
     def run_training(
         self, input_channel: Channel, do_offload=False
-    ) -> tuple[dict, list]:
+    ) -> tuple[dict, list | None]:
         assert not do_offload, (
             "do_offload argument of run_inference/run_training is not supported in FSDP for now"
         )
-        assert not self.is_pipeline, (
+        assert not self.is_pipeline or self.distillation_plan.enabled, (
             "MAFSDPActor currently only supports collocated training"
         )
 
         global_batch, _ = self.get_step_batch(input_channel)
-        assert (
-            "recomputed_logprobs" in global_batch or "rollout_logprobs" in global_batch
-        )
+        if self.distillation_plan.enabled:
+            global_batch = self.prepare_distillation_targets(global_batch)
+            if global_batch is None:
+                self.log_warning(
+                    "Skipping update: an Actor rank has no retained sequences"
+                )
+                return {"skipped_empty_batch": 1.0}, None
+        if self.distillation_plan.need_old_logprobs:
+            assert (
+                "recomputed_logprobs" in global_batch
+                or "rollout_logprobs" in global_batch
+            )
 
         global_batch = self.compute_advantages_and_returns(global_batch)
         global_batch["loss_scales"] = [
             mask.float() for mask in global_batch["response_mask"]
         ]
 
-        if self.cfg.algorithm.normalize_advantages:
+        if (
+            self.distillation_plan.need_task_advantages
+            and self.cfg.algorithm.normalize_advantages
+        ):
             raise AssertionError(
                 "normalize_advantages is not implemented in multi-agent"
             )
@@ -464,6 +588,7 @@ class MAFSDPActor(FSDPActor):
 
         scale_context = {
             "folding_scale": [],
+            "loss_agg_func": self.cfg.algorithm.loss_agg_func,
             "enable_scale_of_group": False,
             "actor_global_batch_size": (
                 self.cfg.data.rollout_batch_size
@@ -474,6 +599,15 @@ class MAFSDPActor(FSDPActor):
         }
         for loss_scale_fn in self.loss_scale_fns:
             global_batch = loss_scale_fn(scale_context, global_batch)
+        if self.distillation_plan.enabled:
+            group_scale = (
+                scale_context.get("distillation_group_scale", 1.0)
+                if self.distillation_plan.need_task_advantages
+                else 1.0
+            )
+            global_batch["distillation_loss_scales"] = [
+                row.clone() * group_scale for row in global_batch["loss_scales"]
+            ]
         if self.pack_traj:
             global_batch = DynamicRolloutResult.pack_traj_batch(
                 scale_context, global_batch
@@ -527,6 +661,12 @@ class MAFSDPActor(FSDPActor):
         Args:
             batch: Real-length token rows and per-sequence metadata.
         """
+        if (
+            self.distillation_plan.enabled
+            and not self.distillation_plan.need_task_advantages
+        ):
+            return batch
+
         with self.worker_timer():
             if batch.get("advantages", None) is None:
                 mask = batch["response_mask"]

@@ -39,9 +39,9 @@ def batch_pad_to_fixed_len(
     pad_token: int,
     left_pad: bool = False,
 ) -> torch.Tensor:
-    """Pad 1-D rows to a fixed width, preserving their device, dtype, and gradients."""
+    """Pad variable-length rows along dim 0 to a fixed width, preserving device, dtype, and gradients."""
     padded = []
     for seq in batch:
-        padding = seq.new_full((max_batch_len - len(seq),), pad_token)
-        padded.append(torch.cat((padding, seq) if left_pad else (seq, padding)))
+        padding = seq.new_full((max_batch_len - len(seq), *seq.shape[1:]), pad_token)
+        padded.append(torch.cat((padding, seq) if left_pad else (seq, padding), dim=0))
     return torch.stack(padded)

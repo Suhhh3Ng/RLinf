@@ -20,6 +20,7 @@ from omegaconf.omegaconf import OmegaConf
 
 from rlinf.agents.searchr1.search_tool_worker import SearchToolWorker
 from rlinf.agents.searchr1.searchr1_agent_loop import Searchr1AgentLoopWorker
+from rlinf.algorithms.distillation.config import build_distillation_plan
 from rlinf.config import validate_cfg
 from rlinf.data.datasets.reasoning import create_reasoning_datasets
 from rlinf.models.tokenization.hf import hf_tokenizer
@@ -27,29 +28,21 @@ from rlinf.runners.agent_ppo_runner import AgentPPORunner
 from rlinf.runners.agent_runner import AgentRunner
 from rlinf.runners.async_agent_runner import AsyncAgentRunner
 from rlinf.scheduler import Cluster, NodePlacementStrategy
-from rlinf.utils.placement import ModelParallelComponentPlacement
+from rlinf.utils.placement import (
+    ModelParallelComponentPlacement,
+    TeacherComponentPlacement,
+)
 from rlinf.utils.utils import output_redirector
-from rlinf.workers.actor.ma_fsdp_actor_worker import MAFSDPActor
-from rlinf.workers.actor.ma_megatron_actor_worker import MAMegatronActor
+from rlinf.workers.actor import get_ma_actor_worker
 from rlinf.workers.agent.tool_worker import ToolWorkerInfo
 from rlinf.workers.critic.ma_megatron_critic_worker import MAMegatronCritic
 from rlinf.workers.inference.utils import get_inference_backend_worker
 from rlinf.workers.rollout.utils import get_rollout_backend_worker
 from rlinf.workers.rollout_buffer.rollout_buffer_worker import RolloutBufferWorker
+from rlinf.workers.teacher.runtime import launch_teacher_workers
 
 """Script to start Search-R1 training"""
 mp.set_start_method("spawn", force=True)
-
-
-def get_ma_actor_worker(cfg):
-    """Select the multi-agent actor worker based on training backend."""
-    if cfg.actor.training_backend == "fsdp":
-        return MAFSDPActor
-    if cfg.actor.training_backend == "megatron":
-        return MAMegatronActor
-    raise ValueError(
-        f"Unsupported training backend for Search-R1 actor: {cfg.actor.training_backend}"
-    )
 
 
 @hydra.main(version_base="1.1")
@@ -170,6 +163,12 @@ def main(cfg) -> None:
         ): ToolWorkerInfo(tool_names=["search"], has_session=False),
     }
 
+    teacher_runtime = None
+    if build_distillation_plan(cfg).enabled:
+        teacher_placement = TeacherComponentPlacement(cfg, cluster)
+        teacher_placement.validate_disjoint(component_placement)
+        teacher_runtime = launch_teacher_workers(cfg, cluster, teacher_placement)
+
     if cfg.runner.get("async_mode", False):
         runner_cls = AsyncAgentRunner
     elif critic_group is not None:
@@ -196,6 +195,7 @@ def main(cfg) -> None:
         "reward": None,
         "agent_loop": agentloop_group,
         "tool_workers": tool_workers,
+        "teacher_runtime": teacher_runtime,
     }
     if rollout_buffer is not None:
         # Only AsyncAgentRunner takes the buffer worker that owns the
@@ -208,10 +208,19 @@ def main(cfg) -> None:
     if session_servers is not None:
         runner_kwargs["session_servers"] = session_servers
         runner_kwargs["session_router"] = session_router
-    runner = runner_cls(**runner_kwargs)
 
-    runner.init_workers()
-    runner.run()
+    runner = None
+    try:
+        runner = runner_cls(**runner_kwargs)
+        runner.init_workers()
+        runner.run()
+    finally:
+        if teacher_runtime is not None:
+            try:
+                if runner is not None:
+                    runner.close_teacher_clients()
+            finally:
+                teacher_runtime.close()
 
 
 if __name__ == "__main__":

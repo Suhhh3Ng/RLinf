@@ -72,6 +72,7 @@ class SGLangWorker(Worker):
         # 'cpu': save weight from cpu and reload weight from cpu
         # None: no need to reload, only used in eval
         self.weight_reload = weight_reload
+        collect_student_topk = config_rollout is None
         if config_rollout is None:
             config_rollout = self._cfg.rollout
         self._cfg_rollout = config_rollout
@@ -107,6 +108,11 @@ class SGLangWorker(Worker):
             trust_remote_code=self._cfg_rollout.model.trust_remote_code,
         )
         self._return_logprobs = self._cfg_rollout.return_logprobs
+        from rlinf.workers.teacher.scoring import rollout_topk_count
+
+        self._student_topk_count = (
+            rollout_topk_count(self._cfg) if collect_student_topk else 0
+        )
         self._sampling_params = SGLangWorker.get_default_sampling_params(
             self._cfg, config_rollout
         )
@@ -232,6 +238,8 @@ class SGLangWorker(Worker):
 
         server_args = ServerArgs(
             model_path=self._cfg_rollout.model.model_path,
+            context_length=self._cfg_rollout.get("max_model_len", None),
+            random_seed=self._cfg_rollout.get("seed", None),
             disable_cuda_graph=not use_cudagraph,
             cuda_graph_max_bs=min(
                 self._cfg_rollout.cuda_graph_max_bs,
@@ -372,7 +380,8 @@ class SGLangWorker(Worker):
             image_data=image_data
             if image_data is not None and any(image_data)
             else None,
-            return_logprob=return_logprob,
+            return_logprob=True if self._student_topk_count else return_logprob,
+            top_logprobs_num=self._student_topk_count,
         )
         return result, request_info
 
@@ -614,6 +623,24 @@ class SGLangWorker(Worker):
 
         return state
 
+    async def close_teacher(self):
+        """Release this worker's Teacher connections without stopping the service."""
+        scorer = getattr(self, "_teacher_scorer", None)
+        self._teacher_scorer = None
+        if scorer is not None:
+            await scorer.close()
+
+    def configure_teacher(self, endpoints, student_policy_version="0"):
+        """Attach frozen Teacher endpoints after engine initialization."""
+        from rlinf.workers.teacher.scoring import RolloutTeacherScorer
+
+        if getattr(self, "_teacher_scorer", None) is None:
+            self._teacher_scorer = RolloutTeacherScorer(
+                self._cfg, endpoints, self._tokenizer
+            )
+        self._teacher_scorer.client.begin_step()
+        self._teacher_scorer.student_policy_version = student_policy_version
+
     async def _async_generate_group(self, seq_group_info: SeqGroupInfo):
         """Generate a group of responses for a request (for GRPO-like behavior)."""
         if seq_group_info.num_aborted == 0:
@@ -674,12 +701,53 @@ class SGLangWorker(Worker):
                 strict=True,
             )
         ]
+        teacher_tasks = []
+        scorer = getattr(self, "_teacher_scorer", None)
         for future in asyncio.as_completed(tasks):
             result, request_info = await future
             seq_group_info.record_sglang_result(
                 request_info["seq_idx"], result, self._logger
             )
+            idx = request_info["seq_idx"]
+            response_ids = seq_group_info.results[idx]["output_ids"]
+            if scorer is not None and idx in seq_group_info.idx_completed:
 
+                async def score_one(index=idx, ids=list(response_ids), output=result):
+                    from rlinf.workers.teacher.scoring import select_rollout_topk
+
+                    selected = (
+                        select_rollout_topk(
+                            output["meta_info"].get("output_top_logprobs"),
+                            len(ids),
+                            scorer.plan.topk,
+                        )
+                        if scorer.plan.need_rollout_topk
+                        else None
+                    )
+                    return index, await scorer.score_sequence(
+                        list(seq_group_info.input_ids),
+                        ids,
+                        str(seq_group_info.id),
+                        selected,
+                        context=seq_group_info.sample_contexts[index]
+                        if seq_group_info.sample_contexts
+                        else None,
+                    )
+
+                teacher_tasks.append(asyncio.create_task(score_one()))
+
+        if scorer is not None:
+            if seq_group_info.idx_aborted:
+                for task in teacher_tasks:
+                    task.cancel()
+                await asyncio.gather(*teacher_tasks, return_exceptions=True)
+                raise RuntimeError(
+                    "Synchronous distillation cannot consume aborted partial sequences"
+                )
+            values = [None] * seq_group_info.group_size
+            for index, target in await asyncio.gather(*teacher_tasks):
+                values[index] = target
+            seq_group_info.teacher_targets = values
         return seq_group_info
 
     async def rollout(self, input_channel: Channel, output_channel: Channel):
@@ -807,7 +875,8 @@ class SGLangWorker(Worker):
                 input_ids=prompt_ids,
                 sampling_params=final_sampling_params,
                 image_data=None,
-                return_logprob=self._return_logprobs,
+                return_logprob=bool(self._return_logprobs or self._student_topk_count),
+                top_logprobs_num=self._student_topk_count,
             )
             # sglang will trim matched stop in result text, so we should only return output_ids
             result_dict = {
@@ -819,6 +888,15 @@ class SGLangWorker(Worker):
                 "version_start": version_start,
                 "version_end": self._weight_version,
             }
+            if self._student_topk_count:
+                from rlinf.algorithms.distillation.config import build_distillation_plan
+                from rlinf.workers.teacher.scoring import select_rollout_topk
+
+                result_dict["topk_token_ids"] = select_rollout_topk(
+                    result["meta_info"].get("output_top_logprobs"),
+                    len(result["output_ids"]),
+                    build_distillation_plan(self._cfg).topk,
+                )
             if self._return_logprobs:
                 result_dict["logprobs"] = [
                     item[0] for item in result["meta_info"]["output_token_logprobs"]

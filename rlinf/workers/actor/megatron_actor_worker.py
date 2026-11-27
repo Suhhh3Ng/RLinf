@@ -37,6 +37,11 @@ from rlinf.utils.placement import (
 from rlinf.utils.resharding.mcore_weight_reshard import MegatronCoreWeightReshard
 from rlinf.utils.resharding.reshard_config import ReshardConfig
 from rlinf.utils.utils import retrieve_model_state_dict_in_cpu
+from rlinf.workers.actor.megatron_distillation import (
+    combine_actor_distillation,
+    distribution_processor,
+    teacher_processor_args,
+)
 from rlinf.workers.megatron_worker import MegatronWorker
 from rlinf.workers.rollout.utils import (
     RankMapper,
@@ -68,6 +73,17 @@ class MegatronActor(MegatronWorker):
             cfg (DictConfig): The configuration for the actor.
         """
         super().__init__(cfg, placement, role)
+        from rlinf.algorithms.distillation.config import (
+            DistillationLossConfig,
+            build_distillation_plan,
+        )
+
+        self.distillation_plan = build_distillation_plan(cfg)
+        self.distillation_loss_config = (
+            DistillationLossConfig(**cfg.distillation.get("distillation_loss", {}))
+            if self.distillation_plan.enabled
+            else None
+        )
 
         # The sharding coordinates dst_tp_rank / dst_ep_rank are derived in
         # _setup_rollout_weight_dst_ranks, not here: they follow the target
@@ -139,13 +155,39 @@ class MegatronActor(MegatronWorker):
     def process_inference_output(self, rollout_result, infer_out):
         rollout_result.recomputed_logprobs = infer_out
 
+    def configure_teacher(self, endpoints, student_policy_version="0"):
+        """Store immutable scoring endpoints for the synchronous update."""
+        from rlinf.workers.teacher.backend import tokenizer_fingerprint
+
+        fingerprint = tokenizer_fingerprint(self.tokenizer)
+        if any(
+            fingerprint != endpoint.model_info.tokenizer_fingerprint
+            for endpoint in endpoints
+        ):
+            raise ValueError("Actor and Teacher tokenizer mappings must match")
+        self._teacher_endpoints = endpoints
+        self._student_policy_version = student_policy_version
+
+    def prepare_distillation_targets(self, batch: dict) -> dict | None:
+        """Coordinate ready rollout targets, skipping all ranks if any is empty."""
+        from rlinf.workers.actor.distillation import has_empty_distillation_rank
+
+        if has_empty_distillation_rank(batch, self.torch_device_type):
+            return None
+        return batch
+
     def get_forward_step_func(self):
         """Acquire the forward step function for the model."""
 
         def forward_output_and_loss_func(dataloader_iter, model):
             batch = next(dataloader_iter)
 
-            batch = {key: val.cuda() for key, val in batch.items()}
+            batch = {
+                key: val.to(self.torch_device_type)
+                if isinstance(val, torch.Tensor) and key != "teacher_logprobs"
+                else val
+                for key, val in batch.items()
+            }
 
             input_ids = batch["input_ids"]
             attention_mask = batch["attention_mask"]
@@ -165,10 +207,22 @@ class MegatronActor(MegatronWorker):
             label_mask[:, : -response_len - 1] = False
             label_mask[:, -1] = False
 
-            def logits_processor(logits, label, label_mask):
+            def logits_processor(logits, label, label_mask, **teacher_args):
                 assert logits.shape[:2] == label.shape[:2]
                 assert label.shape == label_mask.shape
 
+                distribution = {}
+                if (
+                    self.distillation_plan.enabled
+                    and self.return_loss
+                    and self.distillation_plan.target_format != "sampled"
+                ):
+                    distribution = distribution_processor(self, logits, **teacher_args)
+                    if (
+                        not self.distillation_plan.need_current_logprobs
+                        and not self.calculate_entropy
+                    ):
+                        return distribution
                 if self.calculate_entropy:
                     entropy, log_probs = vocab_parallel_entropy_and_log_probs(
                         logits,
@@ -182,9 +236,13 @@ class MegatronActor(MegatronWorker):
                     log_probs = log_probs.masked_fill(~label_mask, 0.0)
                     ret = {"log_probs": log_probs}
 
+                ret.update(distribution)
                 return ret
 
             logits_processor_args = {"label": label, "label_mask": label_mask}
+            logits_processor_args.update(
+                teacher_processor_args(self, batch, dynamic=False)
+            )
 
             output = self.custom_forward(
                 model,
@@ -212,96 +270,125 @@ class MegatronActor(MegatronWorker):
                 return output, id_func
 
             def loss_func(output):
-                curr_logprobs = output["log_probs"][
-                    :, -response_len - 1 : -1
-                ].contiguous()
-
-                advantages = batch["advantages"]
-                # Prefer recomputed_logprobs (from actor inference), fallback to rollout_logprobs
-                old_logprobs = batch.get("recomputed_logprobs")
-                if old_logprobs is None:
-                    old_logprobs = batch["rollout_logprobs"]
-                ref_logprobs = None
-                if "ref_logprobs" in batch:
-                    ref_logprobs = batch["ref_logprobs"]
-
-                if self.cfg.algorithm.get("importance_sampling_fix", False):
-                    if (
-                        "rollout_logprobs" not in batch
-                        or "recomputed_logprobs" not in batch
-                    ):
-                        raise ValueError(
-                            "importance_sampling_fix requires both rollout_logprobs and recomputed_logprobs"
-                        )
-                    advantages, _, _ = apply_importance_sampling_correction(
-                        advantages,
-                        batch["recomputed_logprobs"],
-                        batch["rollout_logprobs"],
-                        self.cfg.algorithm.importance_sampling_clip,
-                    )
+                curr_logprobs = output.get(
+                    "log_probs",
+                    torch.zeros_like(batch["response_mask"], dtype=torch.float32),
+                )[:, -response_len - 1 : -1].contiguous()
 
                 mask = batch["response_mask"][:, -response_len:]
+                ref_logprobs = batch.get("ref_logprobs")
+                loss, metrics_data = None, {}
+                if (
+                    not self.distillation_plan.enabled
+                    or self.distillation_plan.need_task_advantages
+                ):
+                    advantages = batch["advantages"]
+                    # Prefer recomputed_logprobs (from actor inference), fallback to rollout_logprobs
+                    old_logprobs = batch.get("recomputed_logprobs")
+                    if old_logprobs is None:
+                        old_logprobs = batch["rollout_logprobs"]
+                    ref_logprobs = None
+                    if "ref_logprobs" in batch:
+                        ref_logprobs = batch["ref_logprobs"]
 
-                loss, metrics_data = policy_loss(
-                    task_type=self.cfg.runner.task_type,
-                    loss_type=self.cfg.algorithm.loss_type,
-                    loss_agg_func=self.loss_agg_func,
-                    logprobs=curr_logprobs,
-                    old_logprobs=old_logprobs,
-                    advantages=advantages,
-                    clip_ratio_c=self.clip_ratio_c,
-                    clip_ratio_low=self.clip_ratio_low,
-                    clip_ratio_high=self.clip_ratio_high,
-                    loss_mask=mask,
-                    clip_log_ratio_min=self.cfg.algorithm.get(
-                        "clip_log_ratio_min", None
-                    ),
-                    clip_log_ratio_max=self.cfg.algorithm.get(
-                        "clip_log_ratio_max", None
-                    ),
-                    fast_path_zero_loss_mask=True,
-                )
+                    if self.cfg.algorithm.get("importance_sampling_fix", False):
+                        if (
+                            "rollout_logprobs" not in batch
+                            or "recomputed_logprobs" not in batch
+                        ):
+                            raise ValueError(
+                                "importance_sampling_fix requires both rollout_logprobs and recomputed_logprobs"
+                            )
+                        advantages, _, _ = apply_importance_sampling_correction(
+                            advantages,
+                            batch["recomputed_logprobs"],
+                            batch["rollout_logprobs"],
+                            self.cfg.algorithm.importance_sampling_clip,
+                        )
 
-                entropy_loss = torch.zeros(1, device=loss.device)
+                    mask = batch["response_mask"][:, -response_len:]
+
+                    loss, metrics_data = policy_loss(
+                        task_type=self.cfg.runner.task_type,
+                        loss_type=self.cfg.algorithm.loss_type,
+                        loss_agg_func=self.loss_agg_func,
+                        logprobs=curr_logprobs,
+                        old_logprobs=old_logprobs,
+                        advantages=advantages,
+                        clip_ratio_c=self.clip_ratio_c,
+                        clip_ratio_low=self.clip_ratio_low,
+                        clip_ratio_high=self.clip_ratio_high,
+                        loss_mask=mask,
+                        clip_log_ratio_min=self.cfg.algorithm.get(
+                            "clip_log_ratio_min", None
+                        ),
+                        clip_log_ratio_max=self.cfg.algorithm.get(
+                            "clip_log_ratio_max", None
+                        ),
+                        fast_path_zero_loss_mask=True,
+                    )
+
+                regularization_loss = torch.tensor(0.0, device=curr_logprobs.device)
+                entropy_loss = torch.zeros_like(regularization_loss)
                 if self.calculate_entropy:
                     entropy = output["entropy"][:, -response_len - 1 : -1].contiguous()
                     entropy_loss = self.loss_agg_func(entropy, mask=mask)
                     if self.calculate_entropy_loss:
-                        loss = loss - self.cfg.algorithm.entropy_bonus * entropy_loss
+                        regularization_loss = (
+                            regularization_loss
+                            - self.cfg.algorithm.entropy_bonus * entropy_loss
+                        )
 
-                kl_loss = torch.tensor(0.0, device=torch.cuda.current_device())
+                kl_loss = torch.tensor(0.0, device=curr_logprobs.device)
                 if self.kl_beta > 0 and ref_logprobs is not None:
                     kld = kl_penalty(curr_logprobs, ref_logprobs, self.kl_penalty_type)
                     kl_loss = self.loss_agg_func(kld, mask)
-                    loss = loss + kl_loss * self.kl_beta
+                    regularization_loss = regularization_loss + kl_loss * self.kl_beta
+
+                if self.distillation_plan.enabled:
+                    loss, distill_metrics = combine_actor_distillation(
+                        self,
+                        output,
+                        batch,
+                        loss,
+                        dynamic=False,
+                        regularization_loss=regularization_loss,
+                    )
+                    metrics_data.update(distill_metrics)
+                else:
+                    loss = loss + regularization_loss
 
                 # Logging and early stopping according to KL (logp vs ref) or importance ratio (new logp vs old logp).
-                _imp: torch.Tensor = metrics_data["actor/ratio"].clone()
-                torch.distributed.all_reduce(
-                    _imp,
-                    torch.distributed.ReduceOp.AVG,
-                    group=parallel_state.get_data_parallel_group(),
-                )
-
-                # Early stopping.
-                if (
-                    self.cfg.algorithm.early_stop_imp_ratio is not None
-                    and _imp > self.cfg.algorithm.early_stop_imp_ratio
-                ):
-                    self.log_warning(
-                        f"Current importance ratio {_imp.item():.4f} is larger "
-                        f"than early stop threshold {self.cfg.algorithm.early_stop_imp_ratio}. Abandon this microbatch."
+                if "actor/ratio" in metrics_data:
+                    _imp: torch.Tensor = metrics_data["actor/ratio"].clone()
+                    torch.distributed.all_reduce(
+                        _imp,
+                        torch.distributed.ReduceOp.AVG,
+                        group=parallel_state.get_data_parallel_group(),
                     )
-                    loss = loss * 0.0
 
-                if self.cfg.algorithm.use_valid_token_scale:
-                    loss_scale = (
-                        mask.sum()
-                        / self.global_valid_token
-                        * parallel_state.get_data_parallel_world_size()
-                        * self.num_microbatches
-                    )
-                    loss *= loss_scale.item()
+                    # Early stopping.
+                    if (
+                        self.cfg.algorithm.early_stop_imp_ratio is not None
+                        and _imp > self.cfg.algorithm.early_stop_imp_ratio
+                    ):
+                        self.log_warning(
+                            f"Current importance ratio {_imp.item():.4f} is larger "
+                            f"than early stop threshold {self.cfg.algorithm.early_stop_imp_ratio}. Abandon this microbatch."
+                        )
+                        loss = loss * 0.0
+
+                    if (
+                        self.cfg.algorithm.use_valid_token_scale
+                        and not self.distillation_plan.enabled
+                    ):
+                        loss_scale = (
+                            mask.sum()
+                            / self.global_valid_token
+                            * parallel_state.get_data_parallel_world_size()
+                            * self.num_microbatches
+                        )
+                        loss *= loss_scale.item()
 
                 # add to log
                 metrics_data.update(

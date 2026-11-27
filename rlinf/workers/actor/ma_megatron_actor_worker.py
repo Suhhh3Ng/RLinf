@@ -72,6 +72,11 @@ from rlinf.utils.utils import (
 from rlinf.workers.actor.megatron_actor_worker import (
     MegatronActor,
 )
+from rlinf.workers.actor.megatron_distillation import (
+    combine_actor_distillation,
+    distribution_processor,
+    teacher_processor_args,
+)
 from rlinf.workers.megatron_worker import DynamicMegatronBatchMixin
 from rlinf.workers.rollout.session_server.assembly import (
     assemble_group_payload,
@@ -193,10 +198,22 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 [torch.arange(n, device=input_ids.device) < n - 1 for n in lengths]
             )
 
-            def logits_processor(logits, label, label_mask):
+            def logits_processor(logits, label, label_mask, **teacher_args):
                 assert logits.shape[:2] == label.shape[:2]
                 assert label.shape == label_mask.shape
 
+                distribution = {}
+                if (
+                    self.distillation_plan.enabled
+                    and self.return_loss
+                    and self.distillation_plan.target_format != "sampled"
+                ):
+                    distribution = distribution_processor(self, logits, **teacher_args)
+                    if (
+                        not self.distillation_plan.need_current_logprobs
+                        and not self.calculate_entropy
+                    ):
+                        return distribution
                 if self.calculate_entropy:
                     entropy, log_probs = vocab_parallel_entropy_and_log_probs(
                         logits,
@@ -210,9 +227,13 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                     log_probs = log_probs.masked_fill(~label_mask, 0.0)
                     ret = {"log_probs": log_probs}
 
+                ret.update(distribution)
                 return ret
 
             logits_processor_args = {"label": label, "label_mask": label_mask}
+            logits_processor_args.update(
+                teacher_processor_args(self, batch, dynamic=True)
+            )
 
             output = self.custom_forward(
                 model,
@@ -251,16 +272,27 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                         for key in (
                             "advantages",
                             "loss_scales",
+                            "distillation_loss_scales",
+                            "distillation_sequence_counts",
                             "response_mask",
                             "rollout_logprobs",
                             "recomputed_logprobs",
                             "ref_logprobs",
+                            "teacher_valid_mask",
+                            "teacher_logprobs",
+                            "teacher_index",
                         )
                         if key in batch
                     },
                     width,
                     self.tokenizer.eos_token_id,
                     input_ids.device,
+                    cpu_keys=(
+                        ()
+                        if self.distillation_plan.enabled
+                        and self.distillation_plan.target_format == "sampled"
+                        else ("teacher_logprobs",)
+                    ),
                 )
 
             if not self.return_loss:
@@ -271,82 +303,112 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
                 return output, id_func
 
             def loss_func(output):
-                curr_logprobs = align_next_token_scores(output["log_probs"])
-
-                advantages = batch["advantages"]
-                advantages *= batch["loss_scales"]
-                # Prefer recomputed_logprobs, fallback to rollout_logprobs
-                old_logprobs = batch.get("recomputed_logprobs")
-                if old_logprobs is None:
-                    old_logprobs = batch["rollout_logprobs"]
-                ref_logprobs = None
-                if "ref_logprobs" in batch:
-                    ref_logprobs = batch["ref_logprobs"]
-
-                if self.cfg.algorithm.get("importance_sampling_fix", False):
-                    assert False, (
-                        "importance_sampling_fix is not supported for dynamic rollout batch"
-                    )
-                    rollout_logprobs = batch["rollout_logprobs"]
-                    recomputed_logprobs = batch.get("recomputed_logprobs")
-                    advantages = advantages * torch.clamp(
-                        (recomputed_logprobs - rollout_logprobs).exp(),
-                        max=self.cfg.algorithm.importance_sampling_clip,
+                if "log_probs" in output:
+                    curr_logprobs = align_next_token_scores(output["log_probs"])
+                else:
+                    curr_logprobs = torch.zeros_like(
+                        batch["response_mask"], dtype=torch.float32
                     )
 
                 mask = batch["response_mask"]
+                ref_logprobs = batch.get("ref_logprobs")
+                loss, metrics_data = None, {}
+                if (
+                    not self.distillation_plan.enabled
+                    or self.distillation_plan.need_task_advantages
+                ):
+                    advantages = batch["advantages"]
+                    advantages = advantages * batch["loss_scales"]
+                    # Prefer recomputed_logprobs, fallback to rollout_logprobs
+                    old_logprobs = batch.get("recomputed_logprobs")
+                    if old_logprobs is None:
+                        old_logprobs = batch["rollout_logprobs"]
+                    ref_logprobs = None
+                    if "ref_logprobs" in batch:
+                        ref_logprobs = batch["ref_logprobs"]
 
-                loss, metrics_data = policy_loss(
-                    task_type=self.cfg.runner.task_type,
-                    loss_type=self.cfg.algorithm.loss_type,
-                    loss_agg_func=self.loss_agg_func,
-                    logprobs=curr_logprobs,
-                    old_logprobs=old_logprobs,
-                    advantages=advantages,
-                    clip_ratio_c=self.clip_ratio_c,
-                    clip_ratio_low=self.clip_ratio_low,
-                    clip_ratio_high=self.clip_ratio_high,
-                    loss_mask=mask,
-                    clip_log_ratio_min=self.cfg.algorithm.get(
-                        "clip_log_ratio_min", None
-                    ),
-                    clip_log_ratio_max=self.cfg.algorithm.get(
-                        "clip_log_ratio_max", None
-                    ),
-                    fast_path_zero_loss_mask=True,
-                )
+                    if self.cfg.algorithm.get("importance_sampling_fix", False):
+                        assert False, (
+                            "importance_sampling_fix is not supported for dynamic rollout batch"
+                        )
+                        rollout_logprobs = batch["rollout_logprobs"]
+                        recomputed_logprobs = batch.get("recomputed_logprobs")
+                        advantages = advantages * torch.clamp(
+                            (recomputed_logprobs - rollout_logprobs).exp(),
+                            max=self.cfg.algorithm.importance_sampling_clip,
+                        )
 
-                entropy_loss = torch.zeros(1, device=loss.device)
+                    mask = batch["response_mask"]
+
+                    loss, metrics_data = policy_loss(
+                        task_type=self.cfg.runner.task_type,
+                        loss_type=self.cfg.algorithm.loss_type,
+                        loss_agg_func=self.loss_agg_func,
+                        logprobs=curr_logprobs,
+                        old_logprobs=old_logprobs,
+                        advantages=advantages,
+                        clip_ratio_c=self.clip_ratio_c,
+                        clip_ratio_low=self.clip_ratio_low,
+                        clip_ratio_high=self.clip_ratio_high,
+                        loss_mask=mask,
+                        clip_log_ratio_min=self.cfg.algorithm.get(
+                            "clip_log_ratio_min", None
+                        ),
+                        clip_log_ratio_max=self.cfg.algorithm.get(
+                            "clip_log_ratio_max", None
+                        ),
+                        fast_path_zero_loss_mask=True,
+                    )
+
+                regularization_loss = torch.tensor(0.0, device=curr_logprobs.device)
+                entropy_loss = torch.zeros_like(regularization_loss)
                 if self.calculate_entropy:
                     entropy = align_next_token_scores(output["entropy"])
                     entropy_loss = self.loss_agg_func(entropy, mask=mask)
                     if self.calculate_entropy_loss:
-                        loss = loss - self.cfg.algorithm.entropy_bonus * entropy_loss
+                        regularization_loss = (
+                            regularization_loss
+                            - self.cfg.algorithm.entropy_bonus * entropy_loss
+                        )
 
-                kl_loss = torch.tensor(0.0, device=torch.cuda.current_device())
+                kl_loss = torch.tensor(0.0, device=curr_logprobs.device)
                 if self.kl_beta > 0 and ref_logprobs is not None:
                     kld = kl_penalty(curr_logprobs, ref_logprobs, self.kl_penalty_type)
                     kl_loss = self.loss_agg_func(kld * batch["loss_scales"], mask)
-                    loss = loss + kl_loss * self.kl_beta
+                    regularization_loss = regularization_loss + kl_loss * self.kl_beta
+
+                if self.distillation_plan.enabled:
+                    loss, distill_metrics = combine_actor_distillation(
+                        self,
+                        output,
+                        batch,
+                        loss,
+                        dynamic=True,
+                        regularization_loss=regularization_loss,
+                    )
+                    metrics_data.update(distill_metrics)
+                else:
+                    loss = loss + regularization_loss
 
                 # all gather
-                _imp: torch.Tensor = metrics_data["actor/ratio"].clone()
-                torch.distributed.all_reduce(
-                    _imp,
-                    torch.distributed.ReduceOp.AVG,
-                    group=parallel_state.get_data_parallel_group(),
-                )
-
-                # Early stopping.
-                if (
-                    self.cfg.algorithm.early_stop_imp_ratio is not None
-                    and _imp > self.cfg.algorithm.early_stop_imp_ratio
-                ):
-                    self.log_warning(
-                        f"Current importance ratio {_imp.item():.4f} is larger "
-                        f"than early stop threshold {self.cfg.algorithm.early_stop_imp_ratio}. Abandon this microbatch."
+                if "actor/ratio" in metrics_data:
+                    _imp: torch.Tensor = metrics_data["actor/ratio"].clone()
+                    torch.distributed.all_reduce(
+                        _imp,
+                        torch.distributed.ReduceOp.AVG,
+                        group=parallel_state.get_data_parallel_group(),
                     )
-                    loss = loss * 0.0
+
+                    # Early stopping.
+                    if (
+                        self.cfg.algorithm.early_stop_imp_ratio is not None
+                        and _imp > self.cfg.algorithm.early_stop_imp_ratio
+                    ):
+                        self.log_warning(
+                            f"Current importance ratio {_imp.item():.4f} is larger "
+                            f"than early stop threshold {self.cfg.algorithm.early_stop_imp_ratio}. Abandon this microbatch."
+                        )
+                        loss = loss * 0.0
 
                 if self.cfg.algorithm.use_valid_token_scale:
                     loss_scale = (
@@ -427,14 +489,26 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         self._payload_channels = payload_channels
 
         batch, rollout_results = self.get_step_batch(input_channel)
+        if self.distillation_plan.enabled:
+            batch = self.prepare_distillation_targets(batch)
+            if batch is None:
+                self.log_warning(
+                    "Skipping update: an Actor rank has no retained sequences"
+                )
+                return {"skipped_empty_batch": 1.0}, None
         fixed_ppo_targets = self.cfg.critic.get("use_critic_model", False)
-        assert "recomputed_logprobs" in batch or "rollout_logprobs" in batch
+        if self.distillation_plan.need_old_logprobs:
+            assert "recomputed_logprobs" in batch or "rollout_logprobs" in batch
         batch = self.compute_advantages_and_returns(batch)
         batch["loss_scales"] = [
             mask.to(dtype=torch.float32) for mask in batch["response_mask"]
         ]
         # Advantage normalization
-        if self.cfg.algorithm.normalize_advantages and not fixed_ppo_targets:
+        if (
+            self.distillation_plan.need_task_advantages
+            and self.cfg.algorithm.normalize_advantages
+            and not fixed_ppo_targets
+        ):
             assert False, "not implemented in multi-agent"
             mask = batch["response_mask"][:, -self.response_len :]
             batch["advantages"] = masked_normalization(
@@ -457,6 +531,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         # pack traj
         scale_context = {
             "folding_scale": [],
+            "loss_agg_func": self.cfg.algorithm.loss_agg_func,
             "enable_scale_of_group": False,
             "actor_global_batch_size": (
                 self.cfg.data.rollout_batch_size
@@ -467,6 +542,15 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         }
         for loss_scale_fn in self.loss_scale_fns:
             batch = loss_scale_fn(scale_context, batch)
+        if self.distillation_plan.enabled:
+            group_scale = (
+                scale_context.get("distillation_group_scale", 1.0)
+                if self.distillation_plan.need_task_advantages
+                else 1.0
+            )
+            batch["distillation_loss_scales"] = [
+                row.clone() * group_scale for row in batch["loss_scales"]
+            ]
         if self.pack_traj:
             batch = DynamicRolloutResult.pack_traj_batch(scale_context, batch)
             if fixed_ppo_targets:
@@ -721,6 +805,11 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             assert batch.get("advantages") is not None, (
                 "Critic-owned PPO advantages are missing from the actor batch."
             )
+            return batch
+        if (
+            self.distillation_plan.enabled
+            and not self.distillation_plan.need_task_advantages
+        ):
             return batch
         with self.worker_timer():
             if batch.get("advantages") is None:

@@ -17,9 +17,9 @@ Choose a Track
      - Algorithm / Mode
      - Recipes
    * - :doc:`Reasoning <math_reasoning/index>`
-     - Moonlight-16B, Qwen2.5, Qwen3-VL (Megatron / FSDP + SGLang / vLLM)
-     - GRPO, PPO (text & visual reasoning)
-     - :doc:`Moonlight-16B <math_reasoning/moonlight>`, :doc:`Qwen2.5 GRPO <math_reasoning/reasoning>`, :doc:`Qwen2.5 PPO <math_reasoning/reasoning_ppo>`, :doc:`Qwen3-VL Geo3K <qwen3_vl_geo3k>`
+     - Moonlight-16B, Qwen2.5, Qwen3.5, Qwen3-VL (Megatron / FSDP + SGLang / vLLM)
+     - GRPO, PPO, OPD (text & visual reasoning)
+     - :doc:`Moonlight-16B <math_reasoning/moonlight>`, :doc:`Qwen2.5 GRPO <math_reasoning/reasoning>`, :doc:`Qwen2.5 PPO <math_reasoning/reasoning_ppo>`, :doc:`LLM OPD <math_reasoning/opd>`, :doc:`Qwen3-VL Geo3K <qwen3_vl_geo3k>`
    * - :doc:`Agentic RL <agents/index>`
      - Agent Lightning, GLM-4.7-Flash, Qwen2.5, Qwen3-4B
      - Multi-turn tools, MARL, online RL
@@ -58,6 +58,12 @@ Reasoning
       :link-type: doc
 
       Vision-language GRPO training on geometric reasoning (Geo3K) with FSDP and SGLang.
+
+   .. grid-item-card:: LLM On-Policy Distillation (OPD)
+      :link: math_reasoning/opd
+      :link-type: doc
+
+      Synchronous on-policy distillation from one or multiple frozen Teachers using FSDP or Megatron Actors.
 
 Agentic RL
 ----------

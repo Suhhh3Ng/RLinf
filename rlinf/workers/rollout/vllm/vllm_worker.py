@@ -59,6 +59,11 @@ class VLLMWorker(Worker):
         self._return_logprobs = self._cfg.rollout.return_logprobs
         self._sampling_params = self._get_sampling_params_from_config()
         self._tokenizer = self._load_tokenizer()
+        from rlinf.workers.teacher.scoring import rollout_topk_count
+
+        self._student_topk_count = rollout_topk_count(self._cfg)
+        if self._student_topk_count:
+            self._sampling_params.logprobs = self._student_topk_count
         self._vllm_engine = None
         self._async_engine = None
 
@@ -371,6 +376,8 @@ class VLLMWorker(Worker):
         # `task` was dropped from EngineArgs after 0.8.5; generation is inferred.
         if "task" in {field.name for field in fields(EngineArgs)}:
             engine_kwargs["task"] = "generate"
+        if self._student_topk_count:
+            engine_kwargs["max_logprobs"] = self._student_topk_count
         engine_args: EngineArgs = EngineArgs(**engine_kwargs)
         vllm_config: VllmConfig = engine_args.create_engine_config()
 
@@ -400,6 +407,24 @@ class VLLMWorker(Worker):
             await self.offload_engine()
         if self._use_auto_scheduler:
             asyncio.create_task(self._scheduler.main_loop())
+
+    async def close_teacher(self):
+        """Release this worker's Teacher connections without stopping the service."""
+        scorer = getattr(self, "_teacher_scorer", None)
+        self._teacher_scorer = None
+        if scorer is not None:
+            await scorer.close()
+
+    def configure_teacher(self, endpoints, student_policy_version="0"):
+        """Attach frozen Teacher endpoints after engine initialization."""
+        from rlinf.workers.teacher.scoring import RolloutTeacherScorer
+
+        if getattr(self, "_teacher_scorer", None) is None:
+            self._teacher_scorer = RolloutTeacherScorer(
+                self._cfg, endpoints, self._tokenizer
+            )
+        self._teacher_scorer.client.begin_step()
+        self._teacher_scorer.student_policy_version = student_policy_version
 
     async def _async_generate_group(self, seq_group_info: SeqGroupInfo) -> SeqGroupInfo:
         async def generate_with_idx(
@@ -469,10 +494,52 @@ class VLLMWorker(Worker):
                 strict=True,
             )
         ]
+        teacher_tasks = []
+        scorer = getattr(self, "_teacher_scorer", None)
         for future in asyncio.as_completed(tasks):
             idx, request_output = await future
             seq_group_info.record_vllm_result(idx, request_output, self._logger)
+            response_ids = list(seq_group_info.results[idx].outputs[0].token_ids)
+            if scorer is not None and idx in seq_group_info.idx_completed:
 
+                async def score_one(
+                    index=idx, ids=list(response_ids), output=request_output
+                ):
+                    from rlinf.workers.teacher.scoring import select_rollout_topk
+
+                    selected = (
+                        select_rollout_topk(
+                            output.outputs[0].logprobs,
+                            len(ids),
+                            scorer.plan.topk,
+                        )
+                        if scorer.plan.need_rollout_topk
+                        else None
+                    )
+                    return index, await scorer.score_sequence(
+                        list(seq_group_info.input_ids),
+                        ids,
+                        str(seq_group_info.id),
+                        selected,
+                        context=seq_group_info.sample_contexts[index]
+                        if seq_group_info.sample_contexts
+                        else None,
+                    )
+
+                teacher_tasks.append(asyncio.create_task(score_one()))
+
+        if scorer is not None:
+            if seq_group_info.idx_aborted:
+                for task in teacher_tasks:
+                    task.cancel()
+                await asyncio.gather(*teacher_tasks, return_exceptions=True)
+                raise RuntimeError(
+                    "Synchronous distillation cannot consume aborted partial sequences"
+                )
+            values = [None] * seq_group_info.group_size
+            for index, target in await asyncio.gather(*teacher_tasks):
+                values[index] = target
+            seq_group_info.teacher_targets = values
         return seq_group_info
 
     async def rollout(self, input_channel: Channel, output_channel: Channel) -> None:

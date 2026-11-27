@@ -17,6 +17,7 @@ import contextvars
 import copy
 import json
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Optional
 from uuid import uuid4
@@ -57,6 +58,12 @@ class AgentLoopOutput:
     prompt_ids: list[int]
     """Response token ids including LLM generated token, tool response token."""
     response_ids: list[int]
+    response_topk_token_ids: Sequence[Sequence[int]] | None = field(
+        default=None, kw_only=True
+    )
+    teacher_targets: object | None = None
+    teacher_request: object | None = None
+    student_policy_version: str | None = None
     """Prompt text decoded from prompt_ids"""
     prompt_text: str = ""
     """Response text decoded from response_ids"""
@@ -129,7 +136,12 @@ class AgentLoopWorker(Worker):
         if cfg.runner.task_type == "reasoning_eval":
             self.return_logprobs = False
         else:
-            self.return_logprobs = not cfg.algorithm.recompute_logprobs
+            from rlinf.algorithms.distillation.config import build_distillation_plan
+
+            self.return_logprobs = (
+                build_distillation_plan(cfg).need_old_logprobs
+                and not cfg.algorithm.recompute_logprobs
+            )
         self.is_dynamic_rollout_batch = cfg.agentloop.get(
             "is_dynamic_rollout_batch", False
         )
@@ -366,6 +378,31 @@ class AgentLoopWorker(Worker):
         )
         return wi_ids[len(wo_ids) :]
 
+    async def close_teacher(self):
+        """Release this worker's Teacher connections without stopping the service."""
+        scorer = getattr(self, "_teacher_scorer", None)
+        self._teacher_scorer = None
+        if scorer is not None:
+            await scorer.close()
+
+    def configure_teacher(self, endpoints, student_policy_version="0"):
+        """Attach Teacher scoring to training Agent outputs."""
+        from rlinf.workers.teacher.scoring import RolloutTeacherScorer
+
+        if getattr(self, "_teacher_scorer", None) is None:
+            self._teacher_scorer = RolloutTeacherScorer(
+                self.cfg, endpoints, self.tokenizer
+            )
+        self._teacher_scorer.client.begin_step()
+        self._teacher_scorer.student_policy_version = student_policy_version
+
+    async def _run_query_with_teacher(self, *args, sample_context=None, **kwargs):
+        output = await self.run_one_query(*args, **kwargs)
+        scorer = getattr(self, "_teacher_scorer", None)
+        if scorer is not None:
+            output = await scorer.score_agent_output(output, sample_context)
+        return output
+
     async def run_agentloop_rollout_group(
         self,
         input_ids: list[int],
@@ -374,14 +411,21 @@ class AgentLoopWorker(Worker):
         output_channel: Channel,
         group_id: Optional[int] = None,
         task_name: Optional[str] = None,
+        *,
+        sample_contexts=None,
     ):
         """
         Run the agent loop for a group of queries.
         """
         rollout_tasks = []
         # grpo group_size
-        for _ in range(group_size):
-            task = asyncio.create_task(self.run_one_query(copy.deepcopy(input_ids)))
+        for i in range(group_size):
+            task = asyncio.create_task(
+                self._run_query_with_teacher(
+                    copy.deepcopy(input_ids),
+                    sample_context=sample_contexts[i] if sample_contexts else None,
+                )
+            )
             rollout_tasks.append(task)
 
         try:
@@ -416,13 +460,21 @@ class AgentLoopWorker(Worker):
             rollout_request: RolloutRequest = input_channel.get()
 
             send_output_tasks = []
-            for input_ids, answer in zip(
-                rollout_request.input_ids, rollout_request.answers
+            for input_ids, answer, contexts in zip(
+                rollout_request.input_ids,
+                rollout_request.answers,
+                getattr(rollout_request, "sample_contexts", None)
+                or [None] * len(rollout_request.input_ids),
+                strict=True,
             ):
                 send_output_tasks.append(
                     asyncio.create_task(
                         self.run_agentloop_rollout_group(
-                            input_ids, answer, rollout_request.n, output_channel
+                            input_ids,
+                            answer,
+                            rollout_request.n,
+                            output_channel,
+                            **({"sample_contexts": contexts} if contexts else {}),
                         ),
                     )
                 )
@@ -600,7 +652,15 @@ class AgentLoopWorker(Worker):
             ]
         is_end = [True for _ in task_results]
         answers = [answer] * len(task_results)
+        targets = [getattr(r, "teacher_targets", None) for r in task_results]
+        if any(t is None for t in targets) and any(t is not None for t in targets):
+            raise ValueError(
+                "Expected Teacher targets for every sample in a scored group"
+            )
+        requests = [getattr(r, "teacher_request", None) for r in task_results]
         return RolloutResult(
+            teacher_targets=targets if targets and targets[0] is not None else None,
+            teacher_requests=requests if requests and requests[0] is not None else None,
             num_sequence=len(task_results),
             group_size=len(task_results),
             prompt_lengths=prompt_lengths,
@@ -665,6 +725,11 @@ class AgentLoopWorker(Worker):
             llm_response_text,
         )
         append_ids = llm_response_ids + tool_response_ids
+        if generate_context.get("response_topk_token_ids"):
+            generate_context["response_topk_token_ids"].extend(
+                [generate_context["response_topk_token_ids"][0]]
+                * len(tool_response_ids)
+            )
         append_mask = llm_response_mask + tool_response_mask
         append_logprobs = None
         if self.return_logprobs:
@@ -712,6 +777,7 @@ class AgentLoopWorker(Worker):
             prompt_ids=problem_prompt_ids,
             prompt_text=self.tokenizer.decode(problem_prompt_ids),
             response_ids=response_ids,
+            response_topk_token_ids=generate_context.get("response_topk_token_ids"),
             response_text=self.tokenizer.decode(response_ids),
             response_mask=response_mask,
             trace_prints=trace_prints,
@@ -741,6 +807,8 @@ class MultiAgentLoopWorker(AgentLoopWorker):
         output_channel: Channel,
         group_id: Optional[int] = None,
         task_name: Optional[str] = None,
+        *,
+        sample_contexts=None,
     ):
         """
         Run the agent loop for a group of queries.
@@ -761,9 +829,13 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             )
         rollout_tasks: list[asyncio.Task[MultiAgentLoopOutput]] = []
         # grpo group_size
-        for _ in range(group_size):
+        for i in range(group_size):
             task = asyncio.create_task(
-                self.run_one_query(copy.deepcopy(input_ids), answer=answer)
+                self._run_query_with_teacher(
+                    copy.deepcopy(input_ids),
+                    answer=answer,
+                    sample_context=sample_contexts[i] if sample_contexts else None,
+                )
             )
             rollout_tasks.append(task)
 
@@ -1081,8 +1153,12 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             rollout_request: RolloutRequest = input_channel.get()
 
             send_output_tasks: list[asyncio.Task[dict]] = []
-            for input_ids, answer in zip(
-                rollout_request.input_ids, rollout_request.answers
+            for input_ids, answer, contexts in zip(
+                rollout_request.input_ids,
+                rollout_request.answers,
+                getattr(rollout_request, "sample_contexts", None)
+                or [None] * len(rollout_request.input_ids),
+                strict=True,
             ):
                 task = asyncio.create_task(
                     self.run_agentloop_rollout_group(
@@ -1090,6 +1166,7 @@ class MultiAgentLoopWorker(AgentLoopWorker):
                         answer,
                         rollout_request.n,
                         output_channel,
+                        **({"sample_contexts": contexts} if contexts else {}),
                     ),
                 )
                 send_output_tasks.append(task)
@@ -1230,7 +1307,25 @@ class MultiAgentLoopWorker(AgentLoopWorker):
             version_start = None
             version_end = None
 
+        retained_turns = [
+            turn
+            for output in task_results
+            for turn in output.single_turn_outputs
+            if not turn.extra_fields.get("not_training", False)
+        ]
+        if rewards and all(reward is None for reward in rewards):
+            rewards = None
+        elif rewards and any(reward is None for reward in rewards):
+            raise ValueError("Expected either all turn rewards or no turn rewards")
+        targets = [getattr(turn, "teacher_targets", None) for turn in retained_turns]
+        if any(t is None for t in targets) and any(t is not None for t in targets):
+            raise ValueError(
+                "Expected Teacher targets for every retained turn in a scored group"
+            )
+        requests = [getattr(turn, "teacher_request", None) for turn in retained_turns]
         return DynamicRolloutResult(
+            teacher_targets=targets if targets and targets[0] is not None else None,
+            teacher_requests=requests if requests and requests[0] is not None else None,
             num_sequence=len(idx_to_traj),
             group_size=len(task_results),
             idx_to_traj=idx_to_traj,

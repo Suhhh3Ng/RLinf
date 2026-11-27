@@ -58,6 +58,7 @@ jobs:
               - 'pyproject.toml'
               - 'requirements/*.sh'
               - 'requirements/**/*.txt'
+              - 'requirements/patches/**'
               - '.github/workflows/install.yml'
             docker_filter: &docker
               - *install
@@ -162,6 +163,9 @@ jobs:
               - 'rlinf/runners/coding_online_rl_runner.py'
               - 'rlinf/runners/agent_eval_runner.py'
               - 'rlinf/runners/reasoning_eval_runner.py'
+              - 'rlinf/workers/teacher/**'
+              - 'rlinf/workers/actor/distillation.py'
+              - 'rlinf/workers/actor/megatron_distillation.py'
               - 'examples/agent/**'
               - 'examples/reasoning/**'
               - 'tests/e2e_tests/agent/**'
@@ -235,6 +239,9 @@ jobs:
               - 'rlinf/workers/actor/ma_megatron_actor_worker.py'
               - 'rlinf/workers/megatron_worker.py'
               - 'rlinf/workers/agent/**'
+              - 'rlinf/workers/teacher/**'
+              - 'rlinf/workers/actor/distillation.py'
+              - 'rlinf/workers/actor/megatron_distillation.py'
               - 'rlinf/workers/rollout_buffer/**'
               - 'rlinf/runners/async_agent_runner.py'
               # test_data.py loads this script to test reward split preprocessing.

@@ -659,6 +659,45 @@ class TestMathDatasetMultithread:
 
         return data
 
+    @pytest.fixture
+    def dapo_reference(self, mock_tokenizer, mock_config, tmp_path):
+        path = tmp_path / "dapo.jsonl"
+        path.write_text(
+            json.dumps(
+                {
+                    "question": "6 * 7?",
+                    "reward_model": {"style": "rule", "ground_truth": "42"},
+                }
+            )
+            + "\n"
+        )
+        mock_config.reward = {"reward_type": "math"}
+        mock_config.data.answer_key = "reward_model"
+        mock_config.data.apply_chat_template = False
+        mock_config.data.filter_prompt_by_length = False
+        dataset = ReasoningDataset([str(path)], mock_config, mock_tokenizer)
+        return dataset[0].answer
+
+    def test_dapo_reward_model_reference(self, dapo_reference):
+        assert dapo_reference == ["42"]
+
+    def test_dapo_reference_scores_correct_and_incorrect(self, dapo_reference):
+        from concurrent.futures import ThreadPoolExecutor
+
+        pytest.importorskip("word2number")
+        from rlinf.algorithms.rewards.math import MathReward
+        from rlinf.algorithms.rewards.math.math_verifier import verify
+
+        reward = MathReward({"reward_scale": 5})
+        with (
+            ThreadPoolExecutor(1) as pool,
+            mock.patch.object(verify, "global_executor", pool),
+        ):
+            scores = reward.get_reward(
+                [r"\boxed{42}", r"\boxed{41}"], [dapo_reference] * 2
+            )
+        assert scores == [5.0, -5.0]
+
     def test_multithread_vs_singlethread_consistency(
         self, mock_tokenizer, mock_config, sample_data, tmp_path
     ):
@@ -6513,3 +6552,359 @@ def test_dataset_factory_import_does_not_require_gym():
         text=True,
     )
     assert result.returncode == 0, result.stderr
+
+
+@pytest.mark.parametrize("dataset_type", ["reasoning", "wideseek_r1", "rstar2"])
+def test_teacher_route_from_dataset_column(tmp_path, dataset_type):
+    from omegaconf import OmegaConf
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from transformers import PreTrainedTokenizerFast
+
+    from rlinf.data.datasets.reasoning import collate_fn, create_reasoning_datasets
+
+    path = tmp_path / "questions.jsonl"
+    path.write_text('{"prompt":"x","answer":"x","source":"math"}\n')
+    cfg = OmegaConf.create(
+        {
+            "data": {
+                "train_data_paths": str(path),
+                "type": dataset_type,
+                "prompt_key": "prompt",
+                "answer_key": "answer",
+                "max_prompt_length": 4,
+                "apply_chat_template": False,
+            },
+            "runner": {"task_type": "reasoning"},
+            "rollout": {},
+            "distillation": {"enabled": True, "teacher_key": "source"},
+        }
+    )
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(WordLevel({"x": 0}, unk_token="x")), eos_token="x"
+    )
+    dataset, _ = create_reasoning_datasets(cfg, tokenizer)
+    assert collate_fn([dataset[0]])["meta"] == [{"source": "math"}]
+
+
+def test_sample_routes_survive_prompt_splitting():
+    from rlinf.data.schema.reasoning_requests import build_rollout_requests_from_batch
+
+    batch = {
+        "prompt": torch.tensor([[1], [2], [3]]),
+        "length": torch.ones(3, dtype=torch.long),
+        "answer": ["a"] * 3,
+        "image_data": [[]] * 3,
+        "multi_modal_inputs": [None] * 3,
+        "meta": [{"source": key} for key in ("math", "code", "math")],
+    }
+    opts = {
+        "group_size": 2,
+        "split_size": 2,
+        "teacher_keys": ("math", "code"),
+        "route_field": "source",
+    }
+    requests = build_rollout_requests_from_batch(batch, **opts)
+    groups = [group for req in requests for group in req.to_seq_group_infos()]
+    contexts = [ctx for group in groups for ctx in group.sample_contexts]
+    assert [ctx.teacher_index for ctx in contexts] == [1, 1, 0, 0, 1, 1]
+    assert len({ctx.sample_id for ctx in contexts}) == 6
+    assert len({ctx.group_id for ctx in contexts}) == 3
+    assert requests[0].to_seq_group_infos()[0].id == groups[0].id
+    for bad in (None, {"source": "Math"}):
+        batch["meta"][0] = bad
+        with pytest.raises(ValueError, match="code.*math"):
+            build_rollout_requests_from_batch(batch, **opts)
+    del batch["meta"]
+    requests = build_rollout_requests_from_batch(
+        batch, **(opts | {"teacher_keys": ("math",)})
+    )
+    assert requests[0].sample_contexts[0][0].teacher_key == "math"
+
+
+def test_teacher_targets_survive_rollout_split_merge():
+    from rlinf.data.schema.distillation import TeacherTargets
+    from rlinf.data.schema.reasoning_results import DynamicRolloutResult, RolloutResult
+
+    target = TeacherTargets(
+        request_id="request",
+        teacher_key="default",
+        model_fingerprint="model",
+        target_format="sampled",
+        student_policy_version=None,
+        token_ids=torch.tensor([[0], [3], [2]]),
+        logprobs=torch.tensor([[0.0], [-1.5], [-2.0]]),
+        valid_mask=torch.tensor([False, True, True]),
+    )
+    ordinary = RolloutResult(
+        num_sequence=2,
+        group_size=1,
+        prompt_lengths=[1, 1],
+        prompt_ids=[[1], [1]],
+        response_lengths=[2, 2],
+        response_ids=[[3, 2], [3, 2]],
+        is_end=[True, True],
+        teacher_targets=[target, target],
+    )
+    merged = RolloutResult.merge_result_list(RolloutResult.split_results(ordinary, 2))
+    assert len(merged.teacher_targets) == 2
+    for result in RolloutResult._split_single_result_by_group(merged):
+        torch.testing.assert_close(result.teacher_targets[0].logprobs, target.logprobs)
+    dynamic = DynamicRolloutResult(
+        num_sequence=2,
+        group_size=1,
+        idx_to_traj=[0, 0],
+        input_ids=[[1, 3, 2], [1, 3, 2]],
+        prompt_lengths=[1, 1],
+        response_lengths=[2, 2],
+        is_end=[True, True],
+        teacher_targets=[target, target],
+    )
+    merged_dynamic = DynamicRolloutResult.merge_result_list(
+        DynamicRolloutResult.split_results(dynamic, [1, 1])
+    )
+    assert merged_dynamic.rewards is None
+    assert len(merged_dynamic.teacher_targets) == 2
+
+
+def test_teacher_targets_packing_copies_disjoint_spans():
+    from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+
+    batch = {
+        "idx_to_traj": [0, 0],
+        "input_ids": torch.tensor([[1, 2, 3, 0, 0], [1, 2, 3, 4, 5]]),
+        "prompt_lengths": torch.tensor([1, 3]),
+        "response_lengths": torch.tensor([2, 2]),
+        "response_mask": torch.tensor(
+            [[False, True, True, False, False], [False, False, False, True, True]]
+        ),
+        "loss_scales": torch.ones(2, 5),
+        "teacher_token_ids": torch.tensor(
+            [[[0], [7], [8], [0], [0]], [[0], [0], [0], [9], [10]]]
+        ),
+        "teacher_logprobs": torch.tensor(
+            [
+                [[0.0], [-1.0], [-2.0], [0.0], [0.0]],
+                [[0.0], [0.0], [0.0], [-3.0], [-4.0]],
+            ]
+        ),
+        "teacher_valid_mask": torch.tensor(
+            [[False, True, True, False, False], [False, False, False, True, True]]
+        ),
+    }
+    separated = DynamicRolloutResult.pack_traj_batch(
+        {"folding_scale": []}, {**batch, "teacher_index": torch.tensor([0, 1])}
+    )
+    assert separated["teacher_index"].tolist() == [0, 1]
+    batch["teacher_index"] = torch.tensor([1, 1])
+    packed = DynamicRolloutResult.pack_traj_batch({"folding_scale": []}, batch)
+    assert packed["teacher_index"].tolist() == [1]
+    assert packed["teacher_token_ids"].tolist() == [[[0], [7], [8], [9], [10]]]
+    torch.testing.assert_close(
+        packed["teacher_logprobs"],
+        torch.tensor([[[0.0], [-1.0], [-2.0], [-3.0], [-4.0]]]),
+    )
+    assert packed["teacher_valid_mask"].tolist() == [[False, True, True, True, True]]
+
+
+@pytest.mark.parametrize(
+    "mode", ["token-mean", "seq-mean-token-mean", "seq-mean-token-sum"]
+)
+@pytest.mark.parametrize("folding", [[], ["group_level"]])
+@pytest.mark.parametrize("empty_turn", [False, True])
+def test_packed_distillation_preserves_loss_and_gradients(mode, folding, empty_turn):
+    from rlinf.algorithms.distillation.losses import DistillationReductionContext
+    from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+
+    mask = torch.tensor(
+        [
+            [False, True, False, False, False],
+            [False, False, False, True, True],
+            [False, True, True, False, False],
+        ]
+    )
+    valid = mask.clone()
+    if empty_turn:
+        valid[0] = False
+    batch = {
+        "idx_to_traj": [0, 0, 1],
+        "input_ids": torch.tensor([[1, 2, 0, 0, 0], [1, 2, 3, 4, 5], [3, 4, 2, 0, 0]]),
+        "prompt_lengths": torch.tensor([1, 3, 1]),
+        "response_lengths": torch.tensor([1, 2, 2]),
+        "response_mask": mask,
+        "teacher_valid_mask": valid,
+        "loss_scales": torch.ones(3, 5),
+        "distillation_loss_scales": torch.tensor([[1.0] * 5, [0.5] * 5, [2.0] * 5]),
+    }
+    packed = DynamicRolloutResult.pack_traj_batch(
+        {"folding_scale": folding, "loss_agg_func": mode}, batch
+    )
+    assert packed["input_ids"].shape[0] == 2
+    assert packed["distillation_sequence_counts"].sum() == valid.any(-1).sum()
+    values = torch.arange(1.0, 6.0, requires_grad=True)
+
+    def loss(b):
+        active = b["response_mask"] & b["teacher_valid_mask"]
+        denominator = (
+            active.sum()
+            if mode == "token-mean"
+            else b.get("distillation_sequence_counts", active.any(-1)).sum()
+        )
+        return DistillationReductionContext(denominator.item(), mode).reduce(
+            values.unsqueeze(0) * b["distillation_loss_scales"], active
+        )
+
+    before, after = loss(batch), loss(packed)
+    torch.testing.assert_close(after, before)
+    torch.testing.assert_close(
+        torch.autograd.grad(after, values)[0], torch.autograd.grad(before, values)[0]
+    )
+
+
+@pytest.mark.parametrize("pending", [False, True])
+def test_downsampling_preserves_teacher_alignment(pending):
+    from rlinf.data.schema.distillation import (
+        TeacherScoreRequest,
+        TeacherTargets,
+        teacher_targets_to_batch,
+    )
+    from rlinf.data.schema.reasoning_results import RolloutResult
+    from rlinf.utils.down_sampling import down_sample_batch
+
+    targets = [
+        TeacherTargets(
+            str(i),
+            "default",
+            "model",
+            "sampled",
+            None,
+            torch.tensor([[0], [2]]),
+            torch.tensor([[0.0], [-float(i + 1)]]),
+            torch.tensor([False, True]),
+        )
+        for i in range(4)
+    ]
+    requests = [
+        TeacherScoreRequest(
+            str(i),
+            str(i),
+            "group",
+            "default",
+            (1, 2),
+            (False, True),
+            1,
+            "tok",
+            student_policy_version="0",
+        )
+        for i in range(4)
+    ]
+    rr = RolloutResult(
+        num_sequence=4,
+        group_size=2,
+        prompt_lengths=[1] * 4,
+        prompt_ids=[[1]] * 4,
+        response_lengths=[1] * 4,
+        response_ids=[[2]] * 4,
+        is_end=[True] * 4,
+        rewards=[0.0, 0.0, 0.0, 1.0],
+        response_texts=["answer"] * 4,
+        teacher_targets=None if pending else targets,
+        teacher_requests=requests if pending else None,
+    )
+    from rlinf.scheduler import Worker
+
+    groups = [
+        down_sample_batch(group, {"reject_equal_reward": True})
+        for group in RolloutResult.split_results(copy.deepcopy(rr), 2)
+    ]
+    assert sum(group.num_sequence for group in groups) == 4
+    with (
+        patch.object(Worker, "torch_device_type", "cpu"),
+        patch.object(torch.Tensor, "cuda", lambda tensor: tensor),
+    ):
+        empty, retained = [group.to_actor_batch(1, 2, 0) for group in groups]
+    for batches in ([empty], [empty, empty]):
+        merged_empty = RolloutResult.merge_batches(batches)
+        assert merged_empty["input_ids"].numel() == 0
+        if pending:
+            assert merged_empty["teacher_requests"] == []
+        else:
+            assert merged_empty["teacher_logprobs"].shape == (0, 1, 0)
+            assert merged_empty["teacher_valid_mask"].shape == (0, 1)
+    for batches in ([empty, retained, retained], [retained, empty, retained]):
+        merged = RolloutResult.merge_batches(batches)
+        assert merged["input_ids"].shape == (4, 2)
+        if pending:
+            assert [r.request_id for r in merged["teacher_requests"]] == [
+                "2",
+                "3",
+                "2",
+                "3",
+            ]
+        else:
+            torch.testing.assert_close(
+                merged["teacher_logprobs"],
+                torch.tensor([[[-3.0]], [[-4.0]], [[-3.0]], [[-4.0]]]),
+            )
+            assert merged["teacher_valid_mask"].all()
+    result = down_sample_batch(rr, {"reject_equal_reward": True})
+    assert result.num_sequence == 4
+    assert len(result.prompt_ids) == 2
+    if pending:
+        assert [r.request_id for r in result.teacher_requests] == ["2", "3"]
+    else:
+        assert [t.request_id for t in result.teacher_targets] == ["2", "3"]
+        batch = teacher_targets_to_batch(
+            result.teacher_targets,
+            result.prompt_lengths,
+            result.response_lengths,
+            1,
+            response_only=True,
+        )
+        torch.testing.assert_close(
+            batch["teacher_logprobs"], torch.tensor([[[-3.0]], [[-4.0]]])
+        )
+
+
+@pytest.mark.parametrize(
+    ("down_sample_to_n", "reject_equal", "retained"),
+    [(16, False, 16), (16, True, 0), (-1, False, 32)],
+)
+def test_downsampling_preserves_receive_quota(down_sample_to_n, reject_equal, retained):
+    from rlinf.data.schema.reasoning_results import RolloutResult
+    from rlinf.utils.down_sampling import down_sample_batch
+
+    results = []
+    original_count = 0
+    for _ in range(2):
+        result = RolloutResult(
+            num_sequence=32,
+            group_size=32,
+            prompt_lengths=[1] * 32,
+            prompt_ids=[[1]] * 32,
+            response_lengths=[1] * 32,
+            response_ids=[[2]] * 32,
+            is_end=[True] * 32,
+            rewards=[0.0] * 32 if reject_equal else [0.0] * 16 + [1.0] * 16,
+            response_texts=["<answer>ok</answer>"] * 32,
+        )
+        original_count += result.num_sequence
+        results.append(
+            down_sample_batch(
+                result,
+                {
+                    "down_sample_to_n": down_sample_to_n,
+                    "reject_equal_reward": reject_equal,
+                    "roc_error_ratio": True,
+                    "roc_answer_format": True,
+                },
+            )
+        )
+        assert result.num_sequence == 32
+        assert len(result.prompt_ids) == retained
+
+    assert sum(result.num_sequence for result in results) == original_count
+    merged = RolloutResult.merge_result_list(results)
+    assert merged.num_sequence == original_count
+    assert len(merged.prompt_ids) == len(merged.response_ids) == 2 * retained
+    assert merged.rewards.numel() == 2 * retained
