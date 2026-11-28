@@ -108,9 +108,15 @@ class SGLangWorker(Worker):
         )
         self._return_logprobs = self._cfg_rollout.return_logprobs
         from rlinf.algorithms.distillation.config import build_distillation_plan
+        from rlinf.workers.teacher.scoring import rollout_vocabulary
 
         plan = build_distillation_plan(self._cfg) if collect_student_support else None
-        self._student_topk_count = plan.topk if plan and plan.need_rollout_topk else 0
+        self._effective_vocab_size, self._student_topk_count = (
+            rollout_vocabulary(self._cfg, self._tokenizer, plan)
+            if plan and plan.enabled
+            else (None, 0)
+        )
+        self._student_topk = plan.topk if self._student_topk_count else 0
         self._mc_k = plan.mc_k if plan else 1
         self._distillation_pg = plan is not None and plan.use_policy_gradient
         self._return_logprobs = self._return_logprobs or self._mc_k > 1
@@ -427,6 +433,7 @@ class SGLangWorker(Worker):
                 # rank of the instance maps to the same id (degenerates to
                 # the worker rank on single-node).
                 model_instance_id=model_instance_id,
+                effective_vocab_size=self._effective_vocab_size,
             ),
             acquire_free_port=self.acquire_free_port,
             log_info=self.log_info,
@@ -642,6 +649,9 @@ class SGLangWorker(Worker):
 
     async def _async_generate_group(self, seq_group_info: SeqGroupInfo):
         """Generate a group of responses for a request (for GRPO-like behavior)."""
+        scorer = getattr(self, "_teacher_scorer", None)
+        if scorer is not None:
+            scorer.validate_prompt(seq_group_info.input_ids)
         if seq_group_info.num_aborted == 0:
             # No aborted sequences, repeat the input for group_size times
             assert seq_group_info.num_returned == 0
@@ -701,13 +711,26 @@ class SGLangWorker(Worker):
             )
         ]
         teacher_tasks = []
-        scorer = getattr(self, "_teacher_scorer", None)
         for future in asyncio.as_completed(tasks):
             result, request_info = await future
-            seq_group_info.record_sglang_result(
-                request_info["seq_idx"], result, self._logger
-            )
             idx = request_info["seq_idx"]
+            if scorer is not None:
+                from rlinf.workers.teacher.scoring import valid_response_length
+
+                ids = result["output_ids"]
+                length = valid_response_length(ids, scorer.vocab_size)
+                if length < len(ids):
+                    seq_group_info.truncated_indices.add(idx)
+                    result["output_ids"] = ids[:length]
+                    for key in (
+                        "output_token_logprobs",
+                        "output_top_logprobs",
+                        "mc_extra_ids",
+                        "mc_extra_logprobs",
+                    ):
+                        if result["meta_info"].get(key) is not None:
+                            result["meta_info"][key] = result["meta_info"][key][:length]
+            seq_group_info.record_sglang_result(idx, result, self._logger)
             response_ids = seq_group_info.results[idx]["output_ids"]
             if scorer is not None and idx in seq_group_info.idx_completed:
 
@@ -719,6 +742,8 @@ class SGLangWorker(Worker):
                             output["meta_info"].get("output_top_logprobs"),
                             len(ids),
                             scorer.plan.topk,
+                            scorer.vocab_size,
+                            self._student_topk_count,
                         )
                         if scorer.plan.need_rollout_topk
                         else None
@@ -903,13 +928,14 @@ class SGLangWorker(Worker):
                 "version_end": self._weight_version,
             }
             if self._student_topk_count:
-                from rlinf.algorithms.distillation.config import build_distillation_plan
                 from rlinf.workers.teacher.scoring import select_rollout_topk
 
                 result_dict["topk_token_ids"] = select_rollout_topk(
                     result["meta_info"].get("output_top_logprobs"),
                     len(result["output_ids"]),
-                    build_distillation_plan(self._cfg).topk,
+                    self._student_topk,
+                    self._effective_vocab_size,
+                    self._student_topk_count,
                 )
             if self._mc_k > 1:
                 from rlinf.workers.teacher.scoring import read_mc_samples

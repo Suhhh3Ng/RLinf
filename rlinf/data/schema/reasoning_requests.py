@@ -224,6 +224,7 @@ class SeqGroupInfo:
     image_data: Optional[list] = None
     multi_modal_inputs: Optional[dict] = None
     sample_contexts: list[SampleContext] | None = None
+    truncated_indices: set[int] = field(default_factory=set, init=False, compare=False)
 
     def __post_init__(self):
         assert self.group_size > 0, "group_size must be greater than 0"

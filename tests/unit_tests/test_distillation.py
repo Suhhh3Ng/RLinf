@@ -17,6 +17,7 @@
 import tempfile
 import unittest
 from datetime import timedelta
+from math import log
 
 import torch
 import torch.distributed as dist
@@ -75,6 +76,93 @@ def reference(logits, teacher, ids, mode, eps=1e-6):
     return loss.clamp_min(0) if mode == "forward_kl_topk" else loss
 
 
+def _check_unequal_output_heads(rank):
+    effective, shard_width = 3, 4
+    mask = torch.tensor([[True, False]])
+    padding_logits = torch.tensor([[1.0, -1.2, 0.2, 0.9, 0.5]], dtype=torch.float64)
+    lo, hi = rank * shard_width, (rank + 1) * shard_width
+    for teacher_head, student_head in ((3, 3), (3, 4), (4, 3), (4, 5)):
+        p = torch.tensor(
+            [0.25, 0.2, 0.45, 0.1] if teacher_head > effective else [0.25, 0.2, 0.55],
+            dtype=torch.float64,
+        )
+        logp = p.log().expand(1, 2, teacher_head)
+        p_tail = logp[..., effective:].logsumexp(-1)
+        for direction in ("forward", "reverse"):
+            expected_z = padding_logits[..., :student_head].expand(1, 2, -1).clone()
+            expected_z.requires_grad_()
+            logq = expected_z.log_softmax(-1)
+            q_tail = logq[..., effective:].logsumexp(-1)
+            a, b = (logp, logq) if direction == "forward" else (logq, logp)
+            at, bt = (p_tail, q_tail) if direction == "forward" else (q_tail, p_tail)
+            a, b = a[..., :effective], b[..., :effective]
+            tail = at.exp() * (
+                at.masked_fill(at.isneginf(), 0)
+                - bt.masked_fill(bt.isneginf(), log(1e-6))
+            )
+            expected = torch.where(mask, (a.exp() * (a - b)).sum(-1) + tail, 0)
+            expected_grad = torch.autograd.grad(expected.sum(), expected_z)[0].float()
+            for k in (-1, effective):
+                config = DistillationLossConfig(
+                    loss_mode=direction + "_kl_topk_tail",
+                    topk=k,
+                    topk_source="student",
+                    use_policy_gradient=False,
+                )
+                ids = None if k == -1 else torch.tensor([2, 0, 1]).expand(1, 2, -1)
+                target = logp[..., :effective].float()
+                local_target = (
+                    torch.nn.functional.pad(target, (0, 2 * shard_width - effective))[
+                        ..., lo:hi
+                    ]
+                    if ids is None
+                    else target.gather(-1, ids)
+                )
+                z = expected_z.detach().float().requires_grad_()
+                local = torch.nn.functional.pad(
+                    z.detach(), (0, 2 * shard_width - student_head), value=200
+                )[..., lo:hi].requires_grad_()
+                fsdp = compute_distribution_loss(
+                    z,
+                    ids,
+                    target if ids is None else local_target,
+                    config,
+                    valid_mask=mask,
+                    effective_vocab_size=effective,
+                    teacher_padding_logprob=p_tail.float(),
+                )
+                tp = compute_vocab_parallel_distribution_loss(
+                    local,
+                    ids,
+                    local_target,
+                    vocab_start=lo,
+                    vocab_end=hi,
+                    vocab_size=student_head,
+                    tp_group=dist.group.WORLD,
+                    config=config,
+                    valid_mask=mask,
+                    effective_vocab_size=effective,
+                    teacher_padding_logprob=p_tail.float(),
+                )
+                for output in (fsdp, tp):
+                    torch.testing.assert_close(
+                        output.distribution_losses, expected.float()
+                    )
+                    torch.testing.assert_close(
+                        output.tail_loss, torch.where(mask, tail, 0).float()
+                    )
+                torch.testing.assert_close(
+                    torch.autograd.grad(fsdp.distribution_losses.sum(), z)[0],
+                    expected_grad,
+                )
+                torch.testing.assert_close(
+                    torch.autograd.grad(tp.distribution_losses.sum(), local)[0],
+                    torch.nn.functional.pad(
+                        expected_grad, (0, 2 * shard_width - student_head)
+                    )[..., lo:hi],
+                )
+
+
 def _tp_process(rank, path):
     torch.set_num_threads(1)
     dist.init_process_group(
@@ -85,6 +173,7 @@ def _tp_process(rank, path):
         timeout=timedelta(seconds=60),
     )
     try:
+        _check_unequal_output_heads(rank)
         torch.manual_seed(29)
         original = torch.randn(2, 3, 7)
         for tied in (False, True):
@@ -253,7 +342,12 @@ def _empty_rank_process(rank, path):
                 assert "teacher_requests" in batch
         actor.distillation_plan = DistillationPlan(enabled=True, need_rollout_topk=True)
         with patch.object(Worker, "torch_device_type", "cpu"):
-            batch = {"input_ids": torch.ones(2, 2, dtype=torch.long)}
+            batch = {
+                "input_ids": torch.ones(2, 2, dtype=torch.long),
+                "response_lengths": torch.tensor([0, 0] if rank == 0 else [1, 1]),
+            }
+            assert actor.prepare_distillation_targets(batch) is None
+            batch["response_lengths"].fill_(1)
             assert actor.prepare_distillation_targets(batch) is batch
     finally:
         dist.destroy_process_group()
@@ -299,7 +393,13 @@ class TestDistillation(unittest.TestCase):
         sampled = current.log_softmax(-1)[..., 1]
         batch["rollout_logprobs"] = sampled.detach()
         for mode in ("k1", "k2", "k3", "abs", *MODES):
-            for pg in (True,) if mode == "k1" else (False, True):
+            for pg in (
+                (True,)
+                if mode == "k1"
+                else (False,)
+                if mode in MODES
+                else (False, True)
+            ):
                 for topk in (2, -1) if mode in MODES else (1,):
                     with self.subTest(mode=mode, pg=pg, topk=topk):
                         cfg = DistillationLossConfig(
@@ -432,6 +532,108 @@ class TestDistillation(unittest.TestCase):
             )
             self.assertEqual(metrics["distillation/token_count"].item(), 2)
 
+    def test_async_mc4_batch_pack_preserves_behavior_and_gradients(self):
+        from types import SimpleNamespace
+
+        from rlinf.data.schema.distillation import TeacherScoreRequest, TeacherTargets
+        from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+        from rlinf.workers.actor.distillation import fsdp_distillation_forward
+
+        sequences = [[0, 1, 2], [0, 1, 2, 3, 4]]
+        prompts = [1, 3]
+        generator = torch.Generator().manual_seed(23)
+        targets = []
+        for i, (sequence, prompt_length) in enumerate(zip(sequences, prompts)):
+            n = len(sequence)
+            ids = torch.randint(0, 5, (n, 4), generator=generator)
+            ids[:, 0] = torch.tensor(sequence)
+            mask = torch.arange(n) >= prompt_length
+            request = TeacherScoreRequest(
+                str(i),
+                "sample",
+                "group",
+                "default",
+                tuple(sequence),
+                tuple(mask.tolist()),
+                None,
+                "vocab",
+                selected_token_ids=tuple(map(tuple, ids.tolist())),
+                mc_k=4,
+            )
+            target = TeacherTargets(
+                request.request_id,
+                "default",
+                "model",
+                request.target_format,
+                None,
+                ids,
+                -torch.rand(n, 4, generator=generator) - 0.3,
+                mask,
+                behavior_logprobs=-torch.rand(n, 4, generator=generator) - 0.2,
+            )
+            target.validate(request, 5)
+            targets.append(target)
+        result = DynamicRolloutResult(
+            num_sequence=2,
+            group_size=1,
+            idx_to_traj=[0, 0],
+            input_ids=sequences,
+            prompt_lengths=prompts,
+            response_lengths=[2, 2],
+            is_end=[False, True],
+            teacher_targets=targets,
+        )
+        original = result.to_actor_batch()
+        packed = result.pack_traj_batch({}, original)
+        self.assertEqual(len(packed["input_ids"]), 1)
+        torch.testing.assert_close(
+            packed["distillation_behavior_logprobs"][0][1:],
+            torch.cat([t.behavior_logprobs[t.valid_mask] for t in targets]),
+        )
+        config = DistillationLossConfig(loss_mode="k1", mc_k=4)
+        plan = DistillationPlan(
+            enabled=True,
+            separate_async=True,
+            target_format="mc",
+            canonical_loss_mode="k1",
+            mc_k=4,
+            use_policy_gradient=True,
+            need_current_logprobs=False,
+            need_task_rewards=False,
+        )
+        actor = SimpleNamespace(distillation_plan=plan, distillation_loss_config=config)
+        weight = torch.nn.Parameter(torch.randn(5, 5, generator=generator))
+
+        def loss(batch):
+            dense = result.materialize_actor_batch(batch, 6, 0)
+            logits = weight[dense["input_ids"]]
+            output = fsdp_distillation_forward(
+                actor,
+                logits,
+                dense,
+                packed=False,
+                starts=[0] * len(logits),
+                ends=[len(ids) for ids in batch["input_ids"]],
+                response_only=False,
+            )
+            self.assertTrue(
+                (output.distribution_losses[~dense["teacher_valid_mask"]] == 0).all()
+            )
+            return compute_distillation_loss(
+                output,
+                dense,
+                plan=plan,
+                config=config,
+                reduction=DistillationReductionContext(4),
+            )[0]
+
+        expected, actual = loss(original), loss(packed)
+        torch.testing.assert_close(actual, expected)
+        torch.testing.assert_close(
+            torch.autograd.grad(actual, weight)[0],
+            torch.autograd.grad(expected, weight)[0],
+        )
+
     def test_separate_async_derives_behavior_and_support(self):
         cfg = {
             "runner": {"execution_mode": "separate_async"},
@@ -449,7 +651,12 @@ class TestDistillation(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "behavior"):
             build_distillation_plan(cfg)
         del cfg["algorithm"]["recompute_logprobs"]
-        loss.update(loss_mode="reverse_kl_topk", mc_k=1, topk_source="student")
+        loss.update(
+            loss_mode="reverse_kl_topk",
+            mc_k=1,
+            topk_source="student",
+            use_policy_gradient=False,
+        )
         with self.assertRaisesRegex(ValueError, "Student top-k"):
             build_distillation_plan(cfg)
         cfg["runner"]["execution_mode"] = "sync"
@@ -457,6 +664,24 @@ class TestDistillation(unittest.TestCase):
         cfg["runner"]["async_mode"] = True
         with self.assertRaisesRegex(ValueError, "disagrees"):
             build_distillation_plan(cfg)
+
+    def test_distillation_rejects_session_server_on_both_execution_modes(self):
+        cfg = {
+            "algorithm": {"sampling_params": {"temperature": 1.0}},
+            "distillation": {
+                "enabled": True,
+                "teacher_models": {"default": {"model_path": "teacher"}},
+            },
+        }
+        for mode in ("sync", "separate_async"):
+            cfg["runner"] = {"execution_mode": mode}
+            self.assertTrue(build_distillation_plan(cfg).enabled)
+            cfg["session_server"] = {"enable": False}
+            self.assertTrue(build_distillation_plan(cfg).enabled)
+            cfg["session_server"]["enable"] = True
+            with self.assertRaisesRegex(ValueError, "session_server.enable=False"):
+                build_distillation_plan(cfg)
+            del cfg["session_server"]
 
     def test_policy_gradient_rejects_greedy_sampling(self):
         cfg = {
@@ -596,9 +821,11 @@ class TestDistillation(unittest.TestCase):
             tokenizer=range(5),
             cfg=OmegaConf.create({"actor": {"model": {"padded_vocab_size": 8}}}),
             distillation_loss_config=config,
+            _distillation_head_size=8,
+            _distillation_vocab_size=5,
         )
         logits = torch.arange(16.0).reshape(1, 2, 8).requires_grad_()
-        ids = torch.tensor([[[7, 6], [5, 0]]])
+        ids = torch.tensor([[[4, 3], [2, 0]]])
         teacher = torch.zeros_like(logits).log_softmax(-1).gather(-1, ids)
         mask = torch.ones(1, 2, dtype=torch.bool)
         expected = compute_distribution_loss(logits, ids, teacher, config)
@@ -772,6 +999,7 @@ class TestDistillation(unittest.TestCase):
         actor.distillation_loss_config = DistillationLossConfig(
             loss_mode="forward_kl_topk", topk=2, use_policy_gradient=False
         )
+        actor._distillation_vocab_size = 5
         actor.tokenizer = range(5)
         actor.response_len = 1
         actor.entropy_op_type = "torch"
@@ -781,13 +1009,13 @@ class TestDistillation(unittest.TestCase):
             "input_ids": torch.tensor([[1, 2]]),
             "response_mask": torch.tensor([[False, True]]),
             "teacher_valid_mask": torch.tensor([[True]]),
-            "teacher_token_ids": torch.tensor([[[7, 6]]]),
-            "teacher_logprobs": z[:, :1].log_softmax(-1)[..., [7, 6]],
+            "teacher_token_ids": torch.tensor([[[4, 3]]]),
+            "teacher_logprobs": z[:, :1].log_softmax(-1)[..., [4, 3]],
         }
         kwargs = {"packed": False, "starts": [0], "ends": [2], "response_only": True}
         out = fsdp_distillation_forward(actor, z, batch, **kwargs)
         torch.testing.assert_close(out.distribution_losses, torch.zeros(1, 1))
-        expected_mass = z[:, :1].softmax(-1)[..., [7, 6]].sum(-1)
+        expected_mass = z[:, :1].softmax(-1)[..., [4, 3]].sum(-1)
         torch.testing.assert_close(out.student_mass, expected_mass)
         torch.testing.assert_close(out.teacher_mass, expected_mass)
         torch.testing.assert_close(
@@ -803,17 +1031,25 @@ class TestDistillation(unittest.TestCase):
             with self.assertRaises(ValueError):
                 DistillationLossConfig(loss_mode=mode, use_policy_gradient=False)
         for k in (0, -2, True):
-            with self.assertRaises(ValueError):
-                DistillationLossConfig(loss_mode="forward_kl_topk", topk=k)
+            with self.assertRaisesRegex(ValueError, "positive topk"):
+                DistillationLossConfig(
+                    loss_mode="forward_kl_topk", topk=k, use_policy_gradient=False
+                )
+        for mode in MODES:
+            with self.assertRaisesRegex(ValueError, "use_policy_gradient=False"):
+                DistillationLossConfig(loss_mode=mode, use_policy_gradient=True)
         for mode in ("reverse_kl_topk", "reverse_kl_topk_tail"):
             with self.assertRaises(ValueError):
-                DistillationLossConfig(loss_mode=mode, topk_source="teacher")
-            DistillationLossConfig(loss_mode=mode, topk=-1)
+                DistillationLossConfig(
+                    loss_mode=mode, topk_source="teacher", use_policy_gradient=False
+                )
+            DistillationLossConfig(loss_mode=mode, topk=-1, use_policy_gradient=False)
         with self.assertRaises(ValueError):
             DistillationLossConfig(
                 loss_mode="reverse_kl_topk_tail",
                 topk_source="student",
                 log_prob_min_clamp=-10,
+                use_policy_gradient=False,
             )
 
     def test_plan_dependencies_and_no_config_mutation(self):
@@ -929,7 +1165,9 @@ class TestDistillation(unittest.TestCase):
                 torch.zeros(1, 5),
                 torch.tensor([[1, 1]]),
                 torch.full((1, 2), -2.0),
-                DistillationLossConfig(loss_mode="forward_kl_topk", topk=2),
+                DistillationLossConfig(
+                    loss_mode="forward_kl_topk", topk=2, use_policy_gradient=False
+                ),
             )
 
     def test_reverse_tail_teacher_zero_mass(self):
@@ -1148,7 +1386,7 @@ class TestDistillation(unittest.TestCase):
                 )
                 mask = torch.tensor([[True, True]])
                 logp = torch.full((1, 2, 2), -2.0)
-                with self.assertRaisesRegex(ValueError, "Student output vocabulary"):
+                with self.assertRaisesRegex(ValueError, "Student effective vocabulary"):
                     compute_vocab_parallel_distribution_loss(
                         logits,
                         torch.tensor([[[0, 6], [1, 2]]]),
@@ -1244,6 +1482,7 @@ class TestDistillation(unittest.TestCase):
         actor = object.__new__(MAFSDPActor)
         actor.model = deepcopy(dense)
         actor.distillation_head = install_distillation_head(actor.model)
+        actor._distillation_vocab_size = cfg.vocab_size
         self.assertIs(
             actor.model.get_output_embeddings().weight,
             actor.model.get_input_embeddings().weight,

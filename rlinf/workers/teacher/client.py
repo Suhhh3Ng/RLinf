@@ -100,7 +100,7 @@ class TeacherClient:
                 f"Unknown Teacher {key!r}; expected one of {list(self.endpoints)}"
             )
         replicas = self.endpoints[key]
-        request.validate(replicas[0].model_info.vocab_size)
+        request.validate(replicas[0].model_info.effective_vocab_size)
         signature = hashlib.sha256(json.dumps(asdict(request)).encode()).digest()
         pending = self._pending.get(request.request_id)
         if pending is not None:
@@ -170,6 +170,7 @@ class TeacherClient:
                     )
                 chunks.append(chunk)
         data = json.loads(b"".join(chunks))
+        padding = data.get("teacher_padding_logprob")
         result = TeacherTargets(
             request_id=data["request_id"],
             teacher_key=data["teacher_key"],
@@ -181,12 +182,22 @@ class TeacherClient:
             else torch.tensor(data["token_ids"], dtype=torch.long),
             logprobs=torch.tensor(data["logprobs"], dtype=torch.float32),
             valid_mask=torch.tensor(data["valid_mask"], dtype=torch.bool),
+            teacher_padding_logprob=None
+            if padding is None
+            else torch.tensor(
+                [float("-inf") if value is None else value for value in padding],
+                dtype=torch.float32,
+            ),
         )
         if result.model_fingerprint != endpoint.model_info.model_fingerprint:
             raise ValueError(
                 f"Teacher request {request.request_id}: model fingerprint changed"
             )
-        result.validate(request, endpoint.model_info.vocab_size)
+        result.validate(
+            request,
+            endpoint.model_info.effective_vocab_size,
+            endpoint.model_info.vocab_size,
+        )
         return result
 
     async def close(self) -> None:

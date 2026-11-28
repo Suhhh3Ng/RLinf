@@ -57,6 +57,20 @@ class TeacherRuntime:
                 get_logger().exception("Failed to stop a Teacher worker group")
 
 
+def validate_checkpoint_manifest(saved: dict | None, current: dict | None) -> None:
+    """Check saved Teacher identities and routing against the active run."""
+    if saved is None:
+        if current is not None and len(current["models"]) > 1:
+            raise ValueError("Multi-Teacher resume requires a checkpoint manifest")
+        return
+    if "loss" in saved:
+        saved = {**saved, "loss": {"mc_k": 1, **saved["loss"]}}
+    if saved != current:
+        raise ValueError(
+            "Checkpoint Teacher identities, routing or placement differ from this run"
+        )
+
+
 def launch_teacher_workers(cfg, cluster, placement) -> TeacherRuntime:
     """Launch frozen replicas, rolling back partially initialized groups."""
     runtime = TeacherRuntime()
@@ -76,6 +90,7 @@ def launch_teacher_workers(cfg, cluster, placement) -> TeacherRuntime:
                 "replicas": placement.get_replicas(key),
             }
             runtime.manifest["models"][key] = model_state
+            replica_info = None
             for replica_id in range(model.num_replicas):
                 group = TeacherWorker.create_group(key, model, loss).launch(
                     cluster,
@@ -89,18 +104,20 @@ def launch_teacher_workers(cfg, cluster, placement) -> TeacherRuntime:
                         f"Expected one ready endpoint for {key} replica {replica_id}"
                     )
                 info = endpoints[0].model_info
-                if model_state.setdefault("identity", asdict(info)) != asdict(info):
+                if replica_info is not None and replica_info != info:
                     raise ValueError(
                         f"Replicas of Teacher {key} disagree on model identity"
                     )
+                replica_info = info
+                model_state["identity"] = info.checkpoint_identity()
                 if runtime.endpoints:
                     first = runtime.endpoints[0].model_info
-                    if (first.tokenizer_fingerprint, first.vocab_size) != (
-                        info.tokenizer_fingerprint,
-                        info.vocab_size,
+                    if (
+                        first.vocab_mapping_fingerprint
+                        != info.vocab_mapping_fingerprint
                     ):
                         raise ValueError(
-                            f"Teacher {key} has incompatible token IDs or output vocabulary"
+                            f"Expected Teacher {key} to share the run's token-to-ID mapping"
                         )
                 runtime.endpoints.extend(endpoints)
         return runtime

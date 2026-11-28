@@ -215,6 +215,7 @@ class WideSeekR1AgentLoopWorker(MultiAgentLoopWorker):
         is_markdown: bool,
         language: str,
         sub_traj_id: int,
+        parent_turn: AgentLoopOutput,
     ) -> tuple[list[AgentLoopOutput], str]:
         """Execute one planner-created subtask through the worker role loop.
 
@@ -250,6 +251,7 @@ class WideSeekR1AgentLoopWorker(MultiAgentLoopWorker):
             main_task=main_task,
             is_markdown=is_markdown,
             language=language,
+            parent_turn=parent_turn,
         )
         return worker_outputs_buffer, answer_text, total_turn_list, task_failed
 
@@ -369,6 +371,7 @@ class WideSeekR1AgentLoopWorker(MultiAgentLoopWorker):
         main_task: str | None = None,
         is_markdown: bool = False,
         language: str = "en",
+        parent_turn: AgentLoopOutput | None = None,
     ) -> tuple[list[AgentLoopOutput], str]:
         """Run one query under a specific role until stop, failure, or turn budget.
 
@@ -416,6 +419,7 @@ class WideSeekR1AgentLoopWorker(MultiAgentLoopWorker):
 
         succ_end = False
         sub_traj_num = 0
+        dependencies = (parent_turn,) if parent_turn is not None else ()
 
         turn_idx = -1
         for turn_idx in range(max_turns):
@@ -475,9 +479,12 @@ class WideSeekR1AgentLoopWorker(MultiAgentLoopWorker):
                     tool_call_info=tool_call_info
                     if tool_call_info
                     else None,  # if passed, must have tool call
+                    training_dependencies=dependencies,
                 )
             )
 
+            current_turn = output_buffer[-1]
+            dependencies = (current_turn,)
             prompt_ids += response_ids
 
             if len(response_ids) == max_resp_len:
@@ -505,6 +512,7 @@ class WideSeekR1AgentLoopWorker(MultiAgentLoopWorker):
                             is_markdown,
                             language,
                             sub_traj_id + i + sub_traj_num,
+                            current_turn,
                         )
                     )
                 sub_traj_num += len(tasks)
@@ -523,6 +531,8 @@ class WideSeekR1AgentLoopWorker(MultiAgentLoopWorker):
                     # Format tool response with both request and result
                     subtask_text = tool_requests[idx].arguments["subtask"]
                     if not task_failed:
+                        if worker_outputs_buffer:
+                            dependencies += (worker_outputs_buffer[-1],)
                         tool_messages_text.append(
                             get_planner_subtask_result_message(
                                 subtask_idx=idx + 1,

@@ -64,9 +64,13 @@ class AgentLoopOutput:
     response_mc_samples: list[tuple[list[int], list[float]] | None] | None = field(
         default=None, kw_only=True
     )
-    teacher_targets: object | None = None
-    teacher_request: object | None = None
-    student_policy_version: str | None = None
+    teacher_targets: object | None = field(default=None, kw_only=True)
+    teacher_request: object | None = field(default=None, kw_only=True)
+    student_policy_version: str | None = field(default=None, kw_only=True)
+    distillation_truncated: bool = field(default=False, kw_only=True)
+    training_dependencies: tuple["AgentLoopOutput", ...] | None = field(
+        default=None, kw_only=True, repr=False, compare=False
+    )
     """Prompt text decoded from prompt_ids"""
     prompt_text: str = ""
     """Response text decoded from response_ids"""
@@ -399,9 +403,13 @@ class AgentLoopWorker(Worker):
         self._teacher_scorer.client.begin_step()
         self._teacher_scorer.student_policy_version = student_policy_version
 
-    async def _run_query_with_teacher(self, *args, sample_context=None, **kwargs):
-        output = await self.run_one_query(*args, **kwargs)
+    async def _run_query_with_teacher(
+        self, prompt_ids, *args, sample_context=None, **kwargs
+    ):
         scorer = getattr(self, "_teacher_scorer", None)
+        if scorer is not None:
+            scorer.validate_prompt(prompt_ids)
+        output = await self.run_one_query(prompt_ids, *args, **kwargs)
         if scorer is not None:
             output = await scorer.score_agent_output(output, sample_context)
         return output
@@ -659,7 +667,7 @@ class AgentLoopWorker(Worker):
             response_logprobs = [
                 r.response_logprobs[:max_resp_len] for r in task_results
             ]
-        is_end = [True for _ in task_results]
+        is_end = [not r.distillation_truncated for r in task_results]
         answers = [answer] * len(task_results)
         targets = [getattr(r, "teacher_targets", None) for r in task_results]
         if any(t is None for t in targets) and any(t is not None for t in targets):

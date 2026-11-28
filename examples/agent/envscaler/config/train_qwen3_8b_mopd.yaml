@@ -34,7 +34,7 @@ data:
   environment_path: ${oc.env:ENVSCALER_ROOT}/interact_with_env/envscaler_env/data/191_env_metadata.json
   train_data_paths:
     - ${oc.env:ENVSCALER_ROOT}/interact_with_env/envscaler_env/data/rl_scenario_metadata.json
-  math_data_path: /path/to/DAPO-17K.jsonl
+  math_data_path: ./DAPO-17K.jsonl
   apply_chat_template_kwargs:
     enable_thinking: true
   rollout_batch_size: 48
@@ -45,7 +45,7 @@ agentloop:
 
 rollout:
   model:
-    model_path: /path/to/Qwen3-8B
+    model_path: ./Qwen3-8B
   tensor_parallel_size: 1
   return_logprobs: false
 
@@ -63,7 +63,7 @@ distillation:
   teacher_key: data_source
   teacher_models:
     tooluse:
-      model_path: /path/to/Agent-Reflex-8B
+      model_path: ./Agent-Reflex-8B
       inference:
         backend: sglang
         tensor_parallel_size: 1
@@ -74,7 +74,7 @@ distillation:
           max_prefill_tokens: 2048
           mem_fraction_static: 0.75
     math:
-      model_path: /path/to/Composition-RL-8B
+      model_path: ./Composition-RL-8B
       inference:
         backend: sglang
         tensor_parallel_size: 1

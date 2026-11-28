@@ -19,7 +19,7 @@ import torch.distributed as dist
 from torch import Tensor
 
 from .config import DistillationLossConfig
-from .fsdp import DistillationDistributionOutput
+from .fsdp import DistillationDistributionOutput, full_support_padding, padding_kl
 from .losses import compute_mc_pg_tokens
 
 
@@ -71,6 +71,15 @@ class _Sum(torch.autograd.Function):
         return grad, None, None
 
 
+def _parallel_logsumexp(
+    logits: Tensor, group, *, reduce_backward: bool = False
+) -> Tensor:
+    maximum = logits.detach().amax(-1, keepdim=True)
+    dist.all_reduce(maximum, op=dist.ReduceOp.MAX, group=group)
+    local_sum = (logits - maximum).exp().sum(-1, keepdim=True)
+    return _Sum.apply(local_sum, group, reduce_backward).log() + maximum
+
+
 def compute_vocab_parallel_distribution_loss(
     local_logits: Tensor,
     teacher_ids: Tensor | None,
@@ -83,6 +92,8 @@ def compute_vocab_parallel_distribution_loss(
     config: DistillationLossConfig,
     valid_mask: Tensor,
     behavior_logprobs: Tensor | None = None,
+    effective_vocab_size: int | None = None,
+    teacher_padding_logprob: Tensor | None = None,
 ) -> DistillationDistributionOutput:
     """Evaluate full local shards or replicated sparse targets.
 
@@ -96,6 +107,9 @@ def compute_vocab_parallel_distribution_loss(
         tp_group: Tensor-parallel process group.
         config: Distillation objective settings.
         valid_mask: Target-position mask shared across TP ranks.
+        behavior_logprobs: Rollout scores at the MC candidates.
+        effective_vocab_size: Number of valid tokenizer IDs.
+        teacher_padding_logprob: Full-head mass outside the effective IDs.
 
     Returns:
         Replicated per-token losses with gradients for this rank's logits.
@@ -103,13 +117,17 @@ def compute_vocab_parallel_distribution_loss(
     full = teacher_ids is None
     mask = valid_mask.bool()
     z = torch.where(mask.unsqueeze(-1), local_logits.float(), 0.0)
-    real = torch.arange(vocab_start, vocab_end, device=z.device) < vocab_size
+    effective = vocab_size if effective_vocab_size is None else effective_vocab_size
+    if not 1 <= effective <= vocab_size:
+        raise ValueError(
+            f"Expected effective vocabulary in [1, {vocab_size}], got {effective}"
+        )
+    global_ids = torch.arange(vocab_start, vocab_end, device=z.device)
+    real = global_ids < vocab_size
+    valid_ids = global_ids < effective
     z = z.masked_fill(~real, -torch.inf)
-    maximum = z.detach().amax(-1, keepdim=True)
-    dist.all_reduce(maximum, op=dist.ReduceOp.MAX, group=tp_group)
-    local_sum = (z - maximum).exp().sum(-1, keepdim=True)
     # Full shards contribute distinct losses; sparse losses are replicated.
-    log_z = _Sum.apply(local_sum, tp_group, full).log() + maximum
+    log_z = _parallel_logsumexp(z, tp_group, reduce_backward=full)
     t = torch.where(mask.unsqueeze(-1), teacher_logprobs.detach().float(), 0.0)
     mode = config.canonical_loss_mode
     reverse = mode.startswith("reverse")
@@ -118,23 +136,40 @@ def compute_vocab_parallel_distribution_loss(
             raise ValueError(
                 "Full TP targets must match the local vocabulary shard and topk=-1"
             )
-        qlog = torch.where(real, z - log_z, 0.0)
-        p = torch.where(real, t.exp(), 0.0)
-        q = torch.where(real, qlog.exp(), 0.0)
-        token_loss = (q * (qlog - t) if reverse else p * (t - qlog)).sum(-1)
-        token_loss = _Sum.apply(token_loss, tp_group, False)
+        qlog = torch.where(valid_ids, z - log_z, 0.0)
+        t = torch.where(valid_ids, t, 0.0)
+        p = torch.where(valid_ids, t.exp(), 0.0)
+        q = torch.where(valid_ids, qlog.exp(), 0.0)
         pmass = _Sum.apply(p.sum(-1), tp_group, False)
         qmass = _Sum.apply(q.sum(-1), tp_group, False)
-        tail = token_loss * 0
+        if config.log_prob_min_clamp is not None:
+            t = t.clamp_min(config.log_prob_min_clamp)
+            qlog = qlog.clamp_min(config.log_prob_min_clamp)
+            p = torch.where(valid_ids, t.exp(), 0.0)
+        token_loss = (q * (qlog - t) if reverse else p * (t - qlog)).sum(-1)
+        token_loss = _Sum.apply(token_loss, tp_group, False)
     else:
+        expected_width = config.mc_k if config.mc_k > 1 else config.topk
+        if (
+            expected_width is None
+            or not 1 <= expected_width
+            or (config.mc_k == 1 and expected_width > effective)
+            or teacher_ids.shape != t.shape
+            or t.shape != (*z.shape[:-1], expected_width)
+        ):
+            raise ValueError(
+                f"Expected {expected_width} Teacher scores and IDs per position"
+            )
         if teacher_ids.dtype != torch.long:
             raise ValueError("Teacher IDs must have dtype int64")
         ids = torch.where(mask.unsqueeze(-1), teacher_ids, 0)
-        valid_ids = ids[mask]
-        if ((valid_ids < 0) | (valid_ids >= vocab_size)).any():
-            raise ValueError("Teacher IDs must belong to the Student output vocabulary")
+        selected_ids = ids[mask]
+        if ((selected_ids < 0) | (selected_ids >= effective)).any():
+            raise ValueError(
+                "Teacher IDs must belong to the Student effective vocabulary"
+            )
         if config.mc_k == 1:
-            ordered = valid_ids.sort(dim=-1).values
+            ordered = selected_ids.sort(dim=-1).values
             if (ordered[..., 1:] == ordered[..., :-1]).any():
                 raise ValueError(
                     "Teacher support must contain unique IDs at every valid position"
@@ -160,32 +195,41 @@ def compute_vocab_parallel_distribution_loss(
             qlog = qlog.clamp_min(config.log_prob_min_clamp)
             p = t.exp()
         token_loss = (q * (qlog - t) if reverse else p * (t - qlog)).sum(-1)
-        tail = token_loss * 0
-        if mode.endswith("_tail") and config.topk < vocab_size:
-            # scatter_add handles dummy index collisions with actual owned IDs.
-            occupied = torch.zeros_like(z, dtype=torch.long).scatter_add(
-                -1, local_ids, owned.long()
-            )
-            outside = real & (occupied == 0)
-            outside_logits = z.masked_fill(~outside, -torch.inf)
-            outside_max = outside_logits.detach().amax(-1, keepdim=True)
-            dist.all_reduce(outside_max, op=dist.ReduceOp.MAX, group=tp_group)
-            outside_sum = _Sum.apply(
-                (outside_logits - outside_max).exp().sum(-1, keepdim=True),
-                tp_group,
-                False,
-            )
-            qtail_log = (outside_sum.log() + outside_max - log_z).squeeze(-1)
-            qtail = qtail_log.exp()
-            ptail = (1 - pmass).clamp_min(0)
-            if reverse:
-                tail = qtail * (qtail_log - ptail.clamp_min(config.tail_mass_eps).log())
-            else:
-                safe_p = torch.where(ptail > 0, ptail, 1.0)
-                tail = ptail * (
-                    safe_p.log() - qtail.clamp_min(config.tail_mass_eps).log()
-                )
-            token_loss = token_loss + tail
+    tail = token_loss * 0
+    full_support = full or config.topk == effective
+    if full_support:
+        teacher_padding_logprob = full_support_padding(
+            pmass, teacher_padding_logprob, mask
+        )
+    if full or (full_support and mode.endswith("_tail")):
+        qtail_log = torch.full_like(tail, -torch.inf)
+        if effective < vocab_size:
+            padding_logits = z.masked_fill(valid_ids, -torch.inf)
+            # The replicated tail contributes to the full-head denominator once.
+            tail_log_z = log_z.detach() if full and vocab_start != 0 else log_z
+            qtail_log = (
+                _parallel_logsumexp(padding_logits, tp_group) - tail_log_z
+            ).squeeze(-1)
+        tail = padding_kl(
+            teacher_padding_logprob,
+            qtail_log,
+            reverse=reverse,
+            eps=config.tail_mass_eps,
+        )
+    elif mode.endswith("_tail"):
+        occupied = torch.zeros_like(z, dtype=torch.long).scatter_add(
+            -1, local_ids, owned.long()
+        )
+        outside_logits = z.masked_fill(~real | (occupied != 0), -torch.inf)
+        qtail_log = (_parallel_logsumexp(outside_logits, tp_group) - log_z).squeeze(-1)
+        qtail = qtail_log.exp()
+        ptail = (1 - pmass).clamp_min(0)
+        if reverse:
+            tail = qtail * (qtail_log - ptail.clamp_min(config.tail_mass_eps).log())
+        else:
+            safe_p = torch.where(ptail > 0, ptail, 1.0)
+            tail = ptail * (safe_p.log() - qtail.clamp_min(config.tail_mass_eps).log())
+    token_loss = token_loss + tail
     if mode == "forward_kl_topk":
         token_loss = token_loss.clamp_min(0)
     return DistillationDistributionOutput(

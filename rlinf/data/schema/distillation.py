@@ -56,6 +56,7 @@ def teacher_targets_to_batch(
             t.target_format,
             t.student_policy_version,
             t.logprobs.shape[-1],
+            t.teacher_padding_logprob is not None,
         )
         for t in targets
     }
@@ -83,10 +84,22 @@ def teacher_targets_to_batch(
                 f"Teacher {target.teacher_key!r} changed identity within a batch"
             )
     has_token_ids = targets[0].token_ids is not None
+    has_padding = targets[0].teacher_padding_logprob is not None
+    is_mc = targets[0].target_format == "mc"
+    if is_mc and any(
+        target.behavior_logprobs is None
+        or target.behavior_logprobs.shape != target.logprobs.shape
+        for target in targets
+    ):
+        raise ValueError(
+            "MC targets require rollout behavior logprobs for every candidate"
+        )
     if sequence_length is None:
         logprobs_rows: list[torch.Tensor] = []
         valid_mask_rows: list[torch.Tensor] = []
         token_ids_rows: list[torch.Tensor] = []
+        behavior_rows: list[torch.Tensor] = []
+        padding_rows: list[torch.Tensor] = []
         for index, (target, prompt, response) in enumerate(
             zip(targets, prompt_lengths, response_lengths)
         ):
@@ -102,6 +115,14 @@ def teacher_targets_to_batch(
                 token_ids_rows.append(
                     target.token_ids[start:end].detach().cpu().clone()
                 )
+            if is_mc:
+                behavior_rows.append(
+                    target.behavior_logprobs[start:end].detach().cpu().clone()
+                )
+            if has_padding:
+                padding_rows.append(
+                    target.teacher_padding_logprob[start:end].detach().cpu().clone()
+                )
         result: dict[str, torch.Tensor | list[torch.Tensor]] = {
             "teacher_logprobs": logprobs_rows,
             "teacher_valid_mask": valid_mask_rows,
@@ -109,6 +130,10 @@ def teacher_targets_to_batch(
         }
         if has_token_ids:
             result["teacher_token_ids"] = token_ids_rows
+        if is_mc:
+            result["distillation_behavior_logprobs"] = behavior_rows
+        if has_padding:
+            result["teacher_padding_logprob"] = padding_rows
         return result
 
     width = targets[0].logprobs.shape[-1]
@@ -120,7 +145,11 @@ def teacher_targets_to_batch(
     }
     if has_token_ids:
         result["teacher_token_ids"] = torch.zeros(shape, dtype=torch.long)
-    if targets[0].target_format == "mc":
+    if has_padding:
+        result["teacher_padding_logprob"] = torch.full(
+            shape[:2], -torch.inf, dtype=torch.float32
+        )
+    if is_mc:
         result["distillation_behavior_logprobs"] = torch.zeros(
             shape, dtype=torch.float32
         )
@@ -136,15 +165,14 @@ def teacher_targets_to_batch(
             )
         result["teacher_logprobs"][index, :length] = target.logprobs[start:end]
         result["teacher_valid_mask"][index, :length] = target.valid_mask[start:end]
-        if target.target_format == "mc":
-            behavior = target.behavior_logprobs
-            if behavior is None or behavior.shape != target.logprobs.shape:
-                raise ValueError(
-                    "MC targets require rollout behavior logprobs for every candidate"
-                )
-            result["distillation_behavior_logprobs"][index, :length] = behavior[
-                start:end
-            ]
+        if has_padding:
+            result["teacher_padding_logprob"][index, :length] = (
+                target.teacher_padding_logprob[start:end]
+            )
+        if is_mc:
+            result["distillation_behavior_logprobs"][index, :length] = (
+                target.behavior_logprobs[start:end]
+            )
         if target.token_ids is not None:
             result["teacher_token_ids"][index, :length] = target.token_ids[start:end]
     return result
@@ -223,9 +251,7 @@ class TeacherScoreRequest:
                     raise ValueError(
                         f"{prefix}: MC column zero must contain the generated token"
                     )
-                if active and any(
-                    type(i) is not int or not 0 <= i < vocab_size for i in row
-                ):
+                if any(type(i) is not int or not 0 <= i < vocab_size for i in row):
                     raise ValueError(
                         f"{prefix}: selected IDs must belong to the model output vocabulary"
                     )
@@ -249,15 +275,22 @@ class TeacherTargets:
     valid_mask: torch.Tensor
     context: SampleContext | None = None
     behavior_logprobs: torch.Tensor | None = None
+    teacher_padding_logprob: torch.Tensor | None = None
 
     @property
     def teacher_index(self) -> int:
         """Return the run-wide model index, defaulting to zero for legacy single-Teacher targets."""
         return self.context.teacher_index if self.context else 0
 
-    def validate(self, request: TeacherScoreRequest, vocab_size: int) -> None:
+    def validate(
+        self,
+        request: TeacherScoreRequest,
+        vocab_size: int,
+        head_size: int | None = None,
+    ) -> None:
         """Check response identity, support and positional alignment."""
         request.validate(vocab_size)
+        head_size = vocab_size if head_size is None else head_size
         prefix = f"Teacher response {request.request_id} ({request.teacher_key})"
         if (self.request_id, self.teacher_key, self.student_policy_version) != (
             request.request_id,
@@ -294,7 +327,8 @@ class TeacherTargets:
             raise ValueError(
                 f"{prefix}: valid target positions differ from the request"
             )
-        if not self.model_fingerprint or not torch.isfinite(self.logprobs).all():
+        valid_scores = self.logprobs[self.valid_mask]
+        if not self.model_fingerprint or not torch.isfinite(valid_scores).all():
             raise ValueError(
                 f"{prefix}: expected model fingerprint and finite probabilities"
             )
@@ -326,15 +360,44 @@ class TeacherTargets:
                 rows, torch.tensor(expected_ids, dtype=torch.long)[self.valid_mask]
             ):
                 raise ValueError(f"{prefix}: target IDs differ from requested IDs")
+        has_full_support = request.topk in (-1, vocab_size)
+        padding = self.teacher_padding_logprob
+        if has_full_support:
+            if (
+                padding is None
+                or padding.shape != self.valid_mask.shape
+                or padding.device.type != "cpu"
+                or padding.dtype != torch.float32
+                or padding.requires_grad
+            ):
+                raise ValueError(
+                    f"{prefix}: expected a CPU float32 padding logprob per position"
+                )
+            padding = padding[self.valid_mask]
+            if (
+                (head_size < vocab_size)
+                or (padding.isnan() | (padding > 0)).any()
+                or (head_size == vocab_size and not torch.isneginf(padding).all())
+            ):
+                raise ValueError(
+                    f"{prefix}: invalid padding mass for head size {head_size}"
+                )
+        elif padding is not None:
+            raise ValueError(
+                f"{prefix}: padding logprobs require full effective vocabulary support"
+            )
         if expected_format == "mc":
-            if (self.logprobs[self.valid_mask] > 1e-5).any():
+            if (valid_scores > 1e-5).any():
                 raise ValueError(f"{prefix}: expected nonpositive MC log probabilities")
             return
-        masses = self.logprobs[self.valid_mask].exp().sum(-1)
+        masses = valid_scores.exp().sum(-1, dtype=torch.float64)
         if (masses > 1 + 1e-5).any() or (
-            expected_format == "full"
+            has_full_support
             and not torch.allclose(
-                masses, torch.ones_like(masses), atol=1e-5, rtol=1e-5
+                masses + padding.double().exp(),
+                torch.ones_like(masses),
+                atol=1e-5,
+                rtol=0,
             )
         ):
             raise ValueError(

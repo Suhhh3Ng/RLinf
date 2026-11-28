@@ -40,19 +40,14 @@ from rlinf.workers.rollout.utils import RolloutEngineStats
 
 @dataclass
 class RlinfContext:
-    """Runtime context a backend needs to join the RLinf communication mesh.
-
-    Fields mirror the real signature of the sglang-side entry point
-    (`init_rlinf_worker(parent_address, weight_reload, placement, config,
-    model_instance_id)`) but are all RLinf-neutral types, so other backends
-    can consume the same data.
-    """
+    """Runtime context a backend needs to join RLinf and configure its sampler."""
 
     parent_address: WorkerAddress
     weight_reload: Literal["sync", "cpu", None]
     placement: ModelParallelComponentPlacement
     cfg: DictConfig
     model_instance_id: int
+    effective_vocab_size: int | None = None
 
 
 class RolloutBackend(ABC):

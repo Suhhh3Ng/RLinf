@@ -259,6 +259,8 @@ class RolloutResult:
             return_logprobs=return_logprobs,
         )
 
+        for index in seq_group.truncated_indices:
+            result.is_end[index] = False
         result.teacher_targets = seq_group.teacher_targets
         result.teacher_requests = seq_group.teacher_requests
         return result
@@ -273,6 +275,8 @@ class RolloutResult:
             return_logprobs=return_logprobs,
         )
 
+        for index in seq_group.truncated_indices:
+            result.is_end[index] = False
         result.teacher_targets = seq_group.teacher_targets
         result.teacher_requests = seq_group.teacher_requests
         return result
@@ -1088,9 +1092,9 @@ class DynamicRolloutResult:
                 batch[key] = [
                     row[:n].detach().cpu().clone() for row, n in zip(values, lengths)
                 ]
-        if self.teacher_requests is not None:
+        if self.teacher_requests:
             batch["teacher_requests"] = self.teacher_requests
-        if self.teacher_targets is not None:
+        if self.teacher_targets:
             # idx_to_traj is local to a prompt group and can repeat after merging results.
             # Keep a stable sample identity for packing after subsequent DP reordering.
             if any(t.context is not None for t in self.teacher_targets):
@@ -1185,23 +1189,36 @@ class DynamicRolloutResult:
                 "group_size must be provided when adjust_traj_indices is True"
             )
 
-        for key in batches[0].keys():
+        nonempty = [
+            (i, batch)
+            for i, batch in enumerate(batches)
+            if batch["response_lengths"].shape[0] > 0
+        ]
+        indexed_batches = nonempty or list(enumerate(batches))
+        template = indexed_batches[0][1]
+        if any(batch.keys() != template.keys() for _, batch in nonempty):
+            raise ValueError(
+                "Expected identical batch keys for nonempty rollout groups"
+            )
+        for key, value in template.items():
             if key == "idx_to_traj" and adjust_traj_indices:
-                # Special handling for idx_to_traj: adjust with trajectory offset
-                merged_batch[key] = []
-                for i, batch in enumerate(batches):
-                    merged_batch[key].extend([j + i * group_size for j in batch[key]])
-            elif torch.is_tensor(batches[0][key]):
-                merged_batch[key] = torch.cat([batch[key] for batch in batches], dim=0)
-            elif isinstance(batches[0][key], list):
-                merged_batch[key] = []
-                for batch in batches:
-                    merged_batch[key].extend(batch[key])
-            elif isinstance(batches[0][key], (int, float)):
-                # Sum scalar values (e.g., num_valid_planner_turns, num_valid_worker_turns)
-                merged_batch[key] = sum(batch[key] for batch in batches)
+                merged_batch[key] = [
+                    j + i * group_size
+                    for i, batch in indexed_batches
+                    for j in batch[key]
+                ]
+            elif torch.is_tensor(value):
+                merged_batch[key] = torch.cat(
+                    [batch[key] for _, batch in indexed_batches], dim=0
+                )
+            elif isinstance(value, list):
+                merged_batch[key] = [
+                    row for _, batch in indexed_batches for row in batch[key]
+                ]
+            elif isinstance(value, (int, float)):
+                merged_batch[key] = sum(batch.get(key, 0) for batch in batches)
             else:
-                raise ValueError(f"Unsupported batch key type: {type(batches[0][key])}")
+                raise ValueError(f"Unsupported batch key type: {type(value)}")
 
         if return_num_sequence_per_group:
             return merged_batch, num_sequence_per_group
@@ -1313,6 +1330,7 @@ class DynamicRolloutResult:
             "teacher_logprobs",
             "teacher_token_ids",
             "teacher_valid_mask",
+            "teacher_padding_logprob",
             "teacher_index",
             "teacher_sample_id",
             "distillation_behavior_logprobs",
@@ -1354,6 +1372,8 @@ class DynamicRolloutResult:
                 "teacher_logprobs",
                 "teacher_token_ids",
                 "teacher_valid_mask",
+                "teacher_padding_logprob",
+                "distillation_behavior_logprobs",
             ):
                 if key in split_params:
                     rows = batch_pad_to_fixed_len(
@@ -1413,6 +1433,7 @@ class DynamicRolloutResult:
                 "teacher_logprobs",
                 "teacher_token_ids",
                 "teacher_valid_mask",
+                "teacher_padding_logprob",
                 "distillation_behavior_logprobs",
             ):
                 if key not in split_params:
@@ -1496,6 +1517,10 @@ class DynamicRolloutResult:
         Results with versions and results without cannot be mixed: downstream
         staleness statistics would silently drop the version-less part.
         """
+        assert all(
+            (res.version_start is None) == (res.version_end is None)
+            for res in rollout_results
+        ), "Expected both weight versions (version_start/version_end) or neither"
         has_version = [
             res.version_start is not None and res.version_end is not None
             for res in rollout_results
@@ -1525,12 +1550,21 @@ class DynamicRolloutResult:
         """
 
         assert len(rollout_results) > 0, "No rollout results to merge."
-        if len(rollout_results) == 1:
+        if len(rollout_results) == 1 and rollout_results[0].num_sequence:
             return rollout_results[0]
 
+        nonempty = [res for res in rollout_results if res.num_sequence]
         version_start, version_end = DynamicRolloutResult._merge_version_fields(
-            rollout_results
+            nonempty
         )
+        template = (nonempty or rollout_results)[0]
+        if any(
+            res.extra_fields_train.keys() != template.extra_fields_train.keys()
+            for res in nonempty
+        ):
+            raise ValueError(
+                "Expected identical training fields for nonempty rollout groups"
+            )
 
         merged_result = DynamicRolloutResult(
             num_sequence=sum(res.num_sequence for res in rollout_results),
@@ -1543,28 +1577,26 @@ class DynamicRolloutResult:
             is_end=[],
             version_start=version_start,
             version_end=version_end,
-            extra_fields_train=dict.fromkeys(
-                rollout_results[0].extra_fields_train.keys()
-            ),
+            extra_fields_train={key: [] for key in template.extra_fields_train},
         )
 
-        request_presence = [res.teacher_requests is not None for res in rollout_results]
+        request_presence = [res.teacher_requests is not None for res in nonempty]
         if any(request_presence) and not all(request_presence):
             raise ValueError(
                 "Cannot merge pending Student top-k requests with other rollout modes"
             )
-        if all(request_presence):
+        if request_presence and all(request_presence):
             merged_result.teacher_requests = [
-                request for res in rollout_results for request in res.teacher_requests
+                request for res in nonempty for request in res.teacher_requests
             ]
-        presence = [res.teacher_targets is not None for res in rollout_results]
+        presence = [res.teacher_targets is not None for res in nonempty]
         if any(presence) and not all(presence):
             raise ValueError("Cannot merge scored and unscored rollout results")
-        if all(presence):
+        if presence and all(presence):
             merged_result.teacher_targets = [
-                target for res in rollout_results for target in res.teacher_targets
+                target for res in nonempty for target in res.teacher_targets
             ]
-        for res in rollout_results:
+        for res in nonempty:
             # Merge required list fields (size: num_sequence)
             merged_result.idx_to_traj.extend(res.idx_to_traj)
             merged_result.input_ids.extend(res.input_ids)
@@ -1612,8 +1644,6 @@ class DynamicRolloutResult:
 
             for k, v in res.extra_fields_train.items():
                 if v is not None:
-                    if merged_result.extra_fields_train[k] is None:
-                        merged_result.extra_fields_train[k] = []
                     merged_result.extra_fields_train[k].extend(v)
 
         return merged_result

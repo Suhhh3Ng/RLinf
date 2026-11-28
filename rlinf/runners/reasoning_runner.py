@@ -291,22 +291,14 @@ class ReasoningRunner:
                 dataloader_local_path, weights_only=False
             )
             saved = dataloader_state_dict.pop("distillation_manifest", None)
-            if saved is not None and "loss" in saved:
-                saved["loss"].setdefault("mc_k", 1)
+            from rlinf.workers.teacher.runtime import validate_checkpoint_manifest
+
             current = (
                 self.teacher_runtime.manifest
                 if self.teacher_runtime is not None
                 else None
             )
-            if (
-                saved is not None
-                and saved != current
-                or saved is None
-                and len(self.distillation_plan.teacher_keys) > 1
-            ):
-                raise ValueError(
-                    "Checkpoint Teacher identities, routing or placement differ from this run"
-                )
+            validate_checkpoint_manifest(saved, current)
             self.train_dataloader.load_state_dict(dataloader_state_dict)
         else:
             if len(self.distillation_plan.teacher_keys) > 1:

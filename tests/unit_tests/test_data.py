@@ -6667,6 +6667,85 @@ def test_teacher_targets_survive_rollout_split_merge():
     assert len(merged_dynamic.teacher_targets) == 2
 
 
+@pytest.mark.parametrize("scored", [False, True])
+def test_dynamic_rollout_merges_empty_groups_with_teacher_rows(scored):
+    from rlinf.data.schema.distillation import TeacherScoreRequest, TeacherTargets
+    from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+
+    request = TeacherScoreRequest(
+        "request", "sample", "group", "default", (1, 2), (False, True), None, "vocab"
+    )
+    target = TeacherTargets(
+        "request",
+        "default",
+        "model",
+        "sampled",
+        None,
+        torch.tensor([[0], [2]]),
+        torch.tensor([[0.0], [-1.0]]),
+        torch.tensor([False, True]),
+    )
+    valid = DynamicRolloutResult(
+        num_sequence=1,
+        group_size=2,
+        idx_to_traj=[1],
+        input_ids=[[1, 2]],
+        prompt_lengths=[1],
+        response_lengths=[1],
+        is_end=[True],
+        version_start=[0],
+        version_end=[1],
+        extra_fields_train={"idx_to_sub_traj": [0]},
+        teacher_targets=[target] if scored else None,
+        teacher_requests=None if scored else [request],
+    )
+    empty = DynamicRolloutResult(
+        num_sequence=0,
+        group_size=2,
+        idx_to_traj=[],
+        input_ids=[],
+        prompt_lengths=[],
+        response_lengths=[],
+        is_end=[],
+        teacher_targets=[],
+        version_start=[],
+        version_end=[],
+        extra_fields_train={"idx_to_sub_traj": []},
+    )
+    for i, groups in enumerate(((valid, empty), (empty, valid))):
+        merged = DynamicRolloutResult.merge_result_list(list(groups))
+        assert merged.idx_to_traj == [1]
+        assert (merged.version_start, merged.version_end) == ([0], [1])
+        assert merged.teacher_targets == valid.teacher_targets
+        assert merged.teacher_requests == valid.teacher_requests
+        batches, counts = DynamicRolloutResult.merge_batches(
+            [g.to_actor_batch() for g in groups],
+            adjust_traj_indices=True,
+            group_size=2,
+            return_num_sequence_per_group=True,
+        )
+        assert counts == ([1, 0] if i == 0 else [0, 1])
+        assert batches["idx_to_traj"] == [1 + 2 * i]
+        assert batches["extra:idx_to_sub_traj"].tolist() == [0]
+        assert ("teacher_logprobs" in batches) == scored
+        assert ("teacher_requests" in batches) != scored
+    all_empty = DynamicRolloutResult.merge_result_list([empty, empty])
+    assert all_empty.teacher_targets is all_empty.teacher_requests is None
+    assert all_empty.version_start is all_empty.version_end is None
+    assert all_empty.to_actor_batch()["response_lengths"].numel() == 0
+
+    from dataclasses import replace
+
+    with pytest.raises(AssertionError, match="weight versions"):
+        DynamicRolloutResult.merge_result_list(
+            [valid, replace(valid, version_start=None, version_end=None)]
+        )
+    with pytest.raises(ValueError, match="Cannot merge"):
+        DynamicRolloutResult.merge_result_list(
+            [valid, replace(valid, teacher_targets=None, teacher_requests=None)]
+        )
+
+
 def test_teacher_targets_packing_copies_disjoint_spans():
     from rlinf.data.schema.reasoning_results import DynamicRolloutResult
 

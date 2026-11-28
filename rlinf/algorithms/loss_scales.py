@@ -211,7 +211,7 @@ def restore_source_dp_normalization(
         batch["advantages"] = [
             row * ratio for row, ratio in zip(batch["advantages"], ratios)
         ]
-    elif "distillation_loss_scales" in batch:
+    if "distillation_loss_scales" in batch:
         batch["distillation_loss_scales"] = [
             row * ratio for row, ratio in zip(batch["distillation_loss_scales"], ratios)
         ]

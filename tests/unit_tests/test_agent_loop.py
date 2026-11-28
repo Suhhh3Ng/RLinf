@@ -31,10 +31,26 @@ from omegaconf import OmegaConf
 
 from rlinf.data.schema import DiscardedGroup
 from rlinf.workers.agent.agent_loop import (
+    AgentLoopOutput,
     AgentLoopWorker,
     GroupDiscarded,
     MultiAgentLoopWorker,
 )
+
+
+def test_agent_output_keeps_positional_constructor_order():
+    output = AgentLoopOutput([1], [2], "p", "r", [1])
+    assert output.prompt_ids == [1]
+    assert output.response_ids == [2]
+    assert output.prompt_text == "p"
+    assert output.response_text == "r"
+    assert output.response_mask == [1]
+    assert (
+        output.teacher_targets
+        is output.teacher_request
+        is output.student_policy_version
+        is None
+    )
 
 
 class _QueueChannel:
@@ -111,7 +127,7 @@ def _make_group_worker(worker_cls=AgentLoopWorker):
 
 async def _single_query_output(input_ids):
     """One finished single-turn trajectory for the base group method."""
-    return SimpleNamespace(
+    return AgentLoopOutput(
         prompt_ids=[1, 2],
         prompt_text="p",
         response_ids=[3],

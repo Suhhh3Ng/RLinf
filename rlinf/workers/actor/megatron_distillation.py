@@ -28,6 +28,22 @@ from rlinf.algorithms.distillation.megatron import (
 )
 
 
+def _shard_teacher_scores(actor, scores):
+    vocab_size = actor._distillation_vocab_size
+    if scores.shape[-1] != vocab_size:
+        raise ValueError(
+            f"Expected {vocab_size} full Teacher columns, got {scores.shape[-1]}"
+        )
+    tp = parallel_state.get_tensor_model_parallel_world_size()
+    rank = parallel_state.get_tensor_model_parallel_rank()
+    width = actor.cfg.actor.model.padded_vocab_size // tp
+    start = rank * width
+    count = max(0, min(width, vocab_size - start))
+    local = scores.new_zeros((*scores.shape[:-1], width))
+    local[..., :count] = scores[..., start : start + count]
+    return local
+
+
 def teacher_processor_args(actor, batch, *, dynamic: bool):
     """Shift target-position tensors once before the shared packing transform."""
     if not actor.distillation_plan.enabled or not actor.return_loss:
@@ -44,29 +60,21 @@ def teacher_processor_args(actor, batch, *, dynamic: bool):
         "teacher_logprobs",
         "teacher_token_ids",
         "teacher_valid_mask",
+        "teacher_padding_logprob",
         "distillation_behavior_logprobs",
     ):
         if key not in batch:
             continue
         value = batch[key]
+        full = (
+            key == "teacher_logprobs"
+            and actor.distillation_plan.target_format == "full"
+        )
         if ragged:
             rows = []
             for row in value:
-                if (
-                    key == "teacher_logprobs"
-                    and actor.distillation_plan.target_format == "full"
-                ):
-                    tp = parallel_state.get_tensor_model_parallel_world_size()
-                    rank = parallel_state.get_tensor_model_parallel_rank()
-                    padded = actor.cfg.actor.model.padded_vocab_size
-                    shard = padded // tp
-                    start = rank * shard
-                    local = torch.zeros(
-                        (*row.shape[:-1], shard), dtype=row.dtype, device=row.device
-                    )
-                    count = max(0, min(shard, row.shape[-1] - start))
-                    local[..., :count] = row[..., start : start + count]
-                    row = local
+                if full:
+                    row = _shard_teacher_scores(actor, row)
                 shifted = torch.cat(
                     (row[1:], row.new_zeros((1, *row.shape[1:]))), dim=0
                 ).to(device)
@@ -74,21 +82,8 @@ def teacher_processor_args(actor, batch, *, dynamic: bool):
             packed_value, _ = preprocess_ragged_seqs(rows)
             result[key] = packed_value
             continue
-        if (
-            key == "teacher_logprobs"
-            and actor.distillation_plan.target_format == "full"
-        ):
-            tp = parallel_state.get_tensor_model_parallel_world_size()
-            rank = parallel_state.get_tensor_model_parallel_rank()
-            padded = actor.cfg.actor.model.padded_vocab_size
-            shard = padded // tp
-            start = rank * shard
-            local = torch.zeros(
-                (*value.shape[:-1], shard), dtype=value.dtype, device=value.device
-            )
-            count = max(0, min(shard, value.shape[-1] - start))
-            local[..., :count] = value[..., start : start + count]
-            value = local
+        if full:
+            value = _shard_teacher_scores(actor, value)
         aligned = torch.zeros(
             (value.shape[0], length, *value.shape[2:]),
             dtype=value.dtype,
@@ -110,6 +105,7 @@ def distribution_processor(
     teacher_valid_mask,
     teacher_token_ids=None,
     distillation_behavior_logprobs=None,
+    teacher_padding_logprob=None,
 ):
     """Evaluate the vocabulary-parallel objective while logits remain available."""
     rank = parallel_state.get_tensor_model_parallel_rank()
@@ -120,11 +116,13 @@ def distribution_processor(
         teacher_logprobs,
         vocab_start=rank * width,
         vocab_end=(rank + 1) * width,
-        vocab_size=actor.cfg.actor.model.padded_vocab_size,
+        vocab_size=actor._distillation_head_size,
         tp_group=parallel_state.get_tensor_model_parallel_group(),
         config=actor.distillation_loss_config,
         valid_mask=teacher_valid_mask,
         behavior_logprobs=distillation_behavior_logprobs,
+        effective_vocab_size=actor._distillation_vocab_size,
+        teacher_padding_logprob=teacher_padding_logprob,
     )
     return {
         name: getattr(output, name)

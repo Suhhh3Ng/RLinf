@@ -157,14 +157,25 @@ class MegatronActor(MegatronWorker):
 
     def configure_teacher(self, endpoints, student_policy_version="0"):
         """Store immutable scoring endpoints for the synchronous update."""
-        from rlinf.workers.teacher.backend import tokenizer_fingerprint
+        from transformers import AutoConfig
 
-        fingerprint = tokenizer_fingerprint(self.tokenizer)
-        if any(
-            fingerprint != endpoint.model_info.tokenizer_fingerprint
-            for endpoint in endpoints
-        ):
-            raise ValueError("Actor and Teacher tokenizer mappings must match")
+        from rlinf.workers.teacher.backend import validate_student_vocab
+
+        model_cfg = self.cfg.actor.model
+        self._distillation_head_size = (
+            AutoConfig.from_pretrained(
+                model_cfg.model_path,
+                trust_remote_code=model_cfg.get("trust_remote_code", False),
+            )
+            .get_text_config()
+            .vocab_size
+        )
+        _, self._distillation_vocab_size = validate_student_vocab(
+            self.tokenizer,
+            self._distillation_head_size,
+            endpoints,
+            self.distillation_plan.topk,
+        )
         self._teacher_endpoints = endpoints
         self._student_policy_version = student_policy_version
 

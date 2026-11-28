@@ -45,34 +45,53 @@ class VLLMTeacherBackend(TeacherScoringBackend):
         return info
 
     async def score(self, request: TeacherScoreRequest) -> TeacherTargets:
+        self.validate_request(request)
+        full_head = self.reads_full_head(request)
+        if not full_head and request.selected_token_ids is not None:
+            return await self.score_response_tokens(request)
+        count = self.info.vocab_size if full_head else request.topk or 0
+        rows = await self._prefill_scores(request, count, request.request_id)
+        if 0 < count < self.info.effective_vocab_size and self.needs_topk_expansion(
+            request, rows
+        ):
+            expanded = self.expanded_topk_width(count)
+            if expanded > count:
+                del rows
+                rows = await self._prefill_scores(
+                    request, expanded, f"{request.request_id}-expanded"
+                )
+        return self.normalize(request, rows)
+
+    async def _prefill_scores(
+        self, request: TeacherScoreRequest, count: int, request_id: str
+    ):
         from vllm import SamplingParams
         from vllm.inputs import TokensPrompt
 
-        self.validate_request(request)
-        if request.selected_token_ids is not None:
-            return await self.score_response_tokens(request)
-        full = request.topk == -1
-        count = self.info.vocab_size if full else request.topk or 0
+        self.check_payload_budget(request, count)
         output = None
         async for output in self.engine.generate(
             TokensPrompt(prompt_token_ids=list(request.input_ids)),
             SamplingParams(
                 temperature=1.0, max_tokens=1, prompt_logprobs=count, detokenize=False
             ),
-            request.request_id,
+            request_id,
         ):
             pass
         if output is None or output.prompt_logprobs is None:
             raise ValueError(
                 f"Teacher request {request.request_id}: engine returned no prompt scores"
             )
-        rows = [
+        return [
             None
             if row is None
-            else {int(i): float(value.logprob) for i, value in row.items()}
+            else {
+                int(i): float(value.logprob)
+                for i, value in sorted(row.items(), key=lambda item: item[1].rank)
+                if count == 0 or 1 <= value.rank <= count
+            }
             for row in output.prompt_logprobs
         ]
-        return self.normalize(request, rows)
 
     async def score_next(
         self, prefix: tuple[int, ...], selected_ids: tuple[int, ...], request_id: str

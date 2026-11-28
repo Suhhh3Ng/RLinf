@@ -22,7 +22,7 @@ EnvScaler 工具调用 RL 与多 Teacher OPD
    .. grid-item-card:: 环境
       :text-align: center
 
-      EnvScaler（191 个环境 · 2,550 个场景）
+      EnvScaler 共 191 个环境，RL 数据覆盖 51 个环境的 2,550 个场景
 
    .. grid-item-card:: 硬件
       :text-align: center
@@ -53,7 +53,7 @@ EnvScaler 工具调用 RL 与多 Teacher OPD
      - 在 EnvScaler 工具调用（``teacher_tooluse``）和 DAPO 数学推理（``teacher_math``）上联合蒸馏 Qwen3-8B；另提供 ``train_qwen3_8b_mopd_k1_pg`` 与 ``train_qwen3_8b_mopd_student_top64_bp`` 预设。
    * - 评测
      - ``examples/agent/envscaler/config/eval_qwen3_8b.yaml``
-     - 对所有 EnvScaler 环境分层采样并评测，在 ``summary.json`` 输出 ``pass@1`` 与 ``pass@4``。
+     - EnvScaler 仓库包含 191 个环境。默认的 ``rl_scenario_metadata.json`` 覆盖其中 51 个 RL 环境，共 2,550 个场景。评测从每个环境抽取 ``tasks_per_environment`` 条任务。
 
 安装与运行
 ----------
@@ -93,9 +93,10 @@ EnvScaler 工具调用 RL 与多 Teacher OPD
       .. code-block:: bash
 
          python examples/agent/envscaler/train.py \
-           rollout.model.model_path=./Qwen3-1.7B
+           rollout.model.model_path=./Qwen3-1.7B \
+           runner.experiment_name=envscaler-grpo
 
-      .. dropdown:: 对话模式与评测（可选）
+      .. dropdown:: 对话模式（可选）
 
          对话模式需要在各节点启动 Ray 前设置用户模拟服务地址和密钥，再传入 ``agentloop.mode=conversational``：
 
@@ -108,13 +109,32 @@ EnvScaler 工具调用 RL 与多 Teacher OPD
               agentloop.mode=conversational \
               agentloop.user_model=YOUR_SERVED_MODEL
 
-         使用分层评测脚本评估训练后的 Hugging Face checkpoint：
+      .. dropdown:: 评测训练前后的模型
+
+         先评测基座模型。
 
          .. code-block:: bash
 
-            python examples/agent/envscaler/eval.py \
-              --config-name eval_qwen3_8b \
-              rollout.model.model_path=./Qwen3-1.7B
+            python examples/agent/envscaler/eval.py --config-name eval_qwen3_8b \
+              rollout.model.model_path=./Qwen3-1.7B \
+              runner.experiment_name=envscaler-grpo-base
+
+         把 ``GRPO_STEP`` 设为待评测 checkpoint 的训练步数，再导出权重。
+
+         .. code-block:: bash
+
+            GRPO_STEP=200
+            GRPO_WEIGHTS="./logs/envscaler-grpo/checkpoints/global_step_${GRPO_STEP}/actor/model_state_dict/full_weights.pt"
+            python examples/agent/envscaler/export_hf.py --base-model ./Qwen3-1.7B \
+              --weights "$GRPO_WEIGHTS" --output-dir ./Qwen3-1.7B-envscaler
+
+         用相同的采样参数和种子评测导出后的模型，再对比两次的 ``summary.json``\ 。
+
+         .. code-block:: bash
+
+            python examples/agent/envscaler/eval.py --config-name eval_qwen3_8b \
+              rollout.model.model_path=./Qwen3-1.7B-envscaler \
+              runner.experiment_name=envscaler-grpo-trained
 
    .. tab-item:: 多 Teacher OPD（Qwen3-8B）
 
@@ -134,11 +154,28 @@ EnvScaler 工具调用 RL 与多 Teacher OPD
 
       **2. 下载模型**
 
-      准备 Student（``Qwen3-8B``）、DAPO 数学 JSONL 数据集，以及两个与 Qwen3 tokenizer 一致的冻结 Teacher（分别负责工具调用与数学推理）：
+      下载 Student 和两个 Teacher。配置会直接读取这三个模型目录。
 
       .. code-block:: bash
 
          hf download Qwen/Qwen3-8B --local-dir ./Qwen3-8B
+         hf download dongguanting/Agent-Reflex-8B --local-dir ./Agent-Reflex-8B
+         hf download xx18/Composition-RL-8B --local-dir ./Composition-RL-8B
+
+      下载 DAPO 数学数据并转为 ``DAPO-17K.jsonl``，供 ``data.math_data_path`` 读取。
+
+      .. code-block:: bash
+
+         hf download BytedTsinghua-SIA/DAPO-Math-17k data/dapo-math-17k.parquet \
+           --repo-type dataset --local-dir ./DAPO-Math-17k
+         python - <<'PY' > DAPO-17K.jsonl
+         import json
+         import pyarrow.parquet as pq
+
+         for batch in pq.ParquetFile("DAPO-Math-17k/data/dapo-math-17k.parquet").iter_batches():
+             for row in batch.to_pylist():
+                 print(json.dumps(row, ensure_ascii=False))
+         PY
 
       **3. 启动训练**
 
@@ -147,19 +184,42 @@ EnvScaler 工具调用 RL 与多 Teacher OPD
       .. code-block:: bash
 
          python examples/agent/envscaler/train_mopd.py \
-           --config-name train_qwen3_8b_mopd \
-           rollout.model.model_path=./Qwen3-8B \
-           data.math_data_path=./DAPO-17K.jsonl \
-           distillation.teacher_models.tooluse.model_path=./Agent-Reflex-8B \
-           distillation.teacher_models.math.model_path=./Composition-RL-8B
+           --config-name train_qwen3_8b_mopd
 
       .. dropdown:: 其他 MOPD 损失预设（可选）
 
          将 ``--config-name`` 改为 ``train_qwen3_8b_mopd_k1_pg`` 可切换为采样 token policy-gradient OPD，改为 ``train_qwen3_8b_mopd_student_top64_bp`` 可切换为 Student top-64 分布蒸馏。
 
+      .. dropdown:: 评测训练前后的模型
+
+         先评测基座模型。
+
+         .. code-block:: bash
+
+            python examples/agent/envscaler/eval.py --config-name eval_qwen3_8b \
+              rollout.model.model_path=./Qwen3-8B \
+              runner.experiment_name=envscaler-mopd-base
+
+         把 ``MOPD_STEP`` 设为待评测 checkpoint 的训练步数，再导出权重。
+
+         .. code-block:: bash
+
+            MOPD_STEP=125
+            MOPD_WEIGHTS="./logs/MOPD/qwen3-8b-envscaler-dapo-mopd/checkpoints/global_step_${MOPD_STEP}/actor/model_state_dict/full_weights.pt"
+            python examples/agent/envscaler/export_hf.py --base-model ./Qwen3-8B \
+              --weights "$MOPD_WEIGHTS" --output-dir ./Qwen3-8B-envscaler
+
+         用相同的采样参数和种子评测导出后的模型，再对比两次的 ``summary.json``\ 。
+
+         .. code-block:: bash
+
+            python examples/agent/envscaler/eval.py --config-name eval_qwen3_8b \
+              rollout.model.model_path=./Qwen3-8B-envscaler \
+              runner.experiment_name=envscaler-mopd-trained
+
 可视化与结果
 ------------
 
-运行 ``tensorboard --logdir ./logs`` 查看奖励、轮数与各 Teacher 蒸馏曲线。GRPO 重点关注检查清单奖励与响应长度；MOPD 同时关注 ``actor/training/distillation/loss`` 及 ``distillation/tooluse/*``、``distillation/math/*`` 分源指标。
+运行 ``tensorboard --logdir ./logs`` 查看奖励、轮数与各 Teacher 蒸馏曲线。GRPO 重点关注检查清单奖励与响应长度；MOPD 同时关注 ``train/distillation/loss`` 及 ``train/distillation/tooluse/*``、``train/distillation/math/*`` 分源指标。
 
-训练前后用相同随机种子和采样参数运行 ``examples/agent/envscaler/eval.py`` 对比 ``pass@1`` 与 ``pass@4``。通用指标说明见 :doc:`训练指标 </rst_source/reference/metrics>`。
+对比两次评测生成的 ``summary.json`` 中的 ``pass@1`` 和 ``pass@4``\ 。通用指标说明见 :doc:`训练指标 </rst_source/reference/metrics>`\ 。

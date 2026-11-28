@@ -75,6 +75,10 @@ class DistillationLossConfig:
                 f"Expected teacher/student topk_source, got {self.topk_source!r}"
             )
         if mode in DISTRIBUTION_MODES:
+            if self.use_policy_gradient:
+                raise ValueError(
+                    "Distribution objectives require use_policy_gradient=False"
+                )
             if type(self.topk) is not int or (self.topk != -1 and self.topk <= 0):
                 raise ValueError(f"Expected positive topk or -1, got {self.topk!r}")
             if (
@@ -193,6 +197,10 @@ def build_distillation_plan(cfg: Mapping) -> DistillationPlan:
     section = cfg.get("distillation")
     if not section or not section.get("enabled", False):
         return DistillationPlan()
+    if (cfg.get("session_server") or {}).get("enable", False):
+        raise ValueError(
+            "Distillation requires session_server.enable=False so trajectories are scored before buffering"
+        )
     runner = cfg.get("runner", {})
     execution_mode = runner.get(
         "execution_mode", "separate_async" if runner.get("async_mode") else "sync"
@@ -286,10 +294,7 @@ def build_distillation_plan(cfg: Mapping) -> DistillationPlan:
         target_format=target_format,
         scoring_stage="rollout",
         need_rollout_topk=source == "student",
-        need_current_logprobs=not distribution
-        or loss.use_policy_gradient
-        or loss.use_task_rewards
-        or need_ref,
+        need_current_logprobs=not distribution or loss.use_task_rewards or need_ref,
         need_old_logprobs=loss.use_policy_gradient or loss.use_task_rewards,
         need_task_rewards=loss.use_task_rewards,
         need_task_advantages=loss.use_task_rewards,

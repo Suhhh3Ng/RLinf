@@ -75,6 +75,7 @@ class SGLangEngineBackend(RolloutBackend):
                     self._rlinf_ctx.placement,
                     self._rlinf_ctx.cfg,
                     self._rlinf_ctx.model_instance_id,
+                    self._rlinf_ctx.effective_vocab_size,
                 ),
             )
         )
@@ -311,6 +312,7 @@ class SGLangServerBackend(RolloutBackend):
                     self._rlinf_ctx.placement,
                     self._rlinf_ctx.cfg,
                     self._rlinf_ctx.model_instance_id,
+                    self._rlinf_ctx.effective_vocab_size,
                 ),
             )
         )

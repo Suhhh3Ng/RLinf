@@ -30,39 +30,67 @@ from rlinf.data.schema.distillation import (
     TeacherTargets,
 )
 
-from .backend import tokenizer_fingerprint
+from .backend import tokenizer_vocab_mapping, validate_student_vocab
 from .client import TeacherClient
 
 
-def rollout_topk_count(cfg: DictConfig) -> int:
-    """Return the number of model-output candidates collected during rollout."""
-    plan = build_distillation_plan(cfg)
-    if not plan.need_rollout_topk:
-        return 0
-    return plan.topk
+def student_head_size(cfg: DictConfig) -> int:
+    """Read the physical output width from the Student rollout model."""
+    from transformers import AutoConfig
+
+    model = cfg.rollout.model
+    return (
+        AutoConfig.from_pretrained(
+            model.model_path, trust_remote_code=model.get("trust_remote_code", False)
+        )
+        .get_text_config()
+        .vocab_size
+    )
+
+
+def rollout_vocabulary(cfg, tokenizer, plan) -> tuple[int, int]:
+    """Return the effective vocabulary and native top-k request width."""
+    head = student_head_size(cfg)
+    _, vocab = tokenizer_vocab_mapping(tokenizer, head)
+    if plan.topk is not None and plan.topk > vocab:
+        raise ValueError(
+            f"Expected top-k at most {vocab} valid token IDs, got {plan.topk}"
+        )
+    count = min(head, plan.topk + head - vocab) if plan.need_rollout_topk else 0
+    return vocab, count
 
 
 def select_rollout_topk(
-    rows: list | None, response_length: int, topk: int
+    rows: list | None, response_length: int, topk: int, vocab_size: int, count: int
 ) -> tuple[tuple[int, ...], ...]:
-    """Keep K unique model-output IDs per position from engine logprob rows."""
+    """Keep the first K effective IDs from each native top-ranked row."""
     if rows is None or len(rows) != response_length:
         raise ValueError("Student rollout top-k rows must match the response length")
     selected = []
     for row in rows:
         values = (
-            [(int(i), float(value.logprob)) for i, value in row.items()]
+            [
+                int(i)
+                for i, value in sorted(row.items(), key=lambda item: item[1].rank)
+                if 1 <= value.rank <= count
+            ]
             if isinstance(row, dict)
-            else [(int(item[1]), float(item[0])) for item in row]
+            else [int(item[1]) for item in row[:count]]
         )
-        values = sorted(values, key=lambda item: (-item[1], item[0]))
-        ids = tuple(i for i, _ in values[:topk])
-        if len(ids) != topk or len(set(ids)) != topk or any(i < 0 for i in ids):
+        ids = tuple(dict.fromkeys(i for i in values if 0 <= i < vocab_size))[:topk]
+        if len(ids) != topk:
             raise ValueError(
-                f"Student rollout must return {topk} unique model-output token IDs per position"
+                f"Expected {topk} valid Student top-k IDs, found {len(ids)} in {count} candidates"
             )
         selected.append(ids)
     return tuple(selected)
+
+
+def valid_response_length(ids: Sequence[int], vocab_size: int) -> int:
+    """Return the prefix length before the first token outside the tokenizer."""
+    return next(
+        (i for i, token in enumerate(ids) if not 0 <= token < vocab_size), len(ids)
+    )
 
 
 def read_mc_samples(result: dict, mc_k: int) -> list[tuple[list[int], list[float]]]:
@@ -94,33 +122,21 @@ class RolloutTeacherScorer:
         self.client = TeacherClient(
             endpoints, remember_completed=not self.plan.separate_async
         )
-        self.fingerprint = tokenizer_fingerprint(tokenizer)
+        self.tokenizer = tokenizer
+        self.fingerprint, self.vocab_size = validate_student_vocab(
+            tokenizer, student_head_size(cfg), endpoints, self.plan.topk
+        )
         self.teacher_key = (
             endpoints[0].teacher_key if len(self.client.endpoints) == 1 else None
         )
-        if any(
-            self.fingerprint != endpoint.model_info.tokenizer_fingerprint
-            for endpoint in endpoints
-        ):
-            raise ValueError("Student and Teacher tokenizer mappings must be identical")
         if set(self.plan.teacher_keys) != self.client.endpoints.keys():
             raise ValueError("Expected a ready endpoint for every configured Teacher")
-        if len(self.plan.teacher_keys) > 1:
-            from transformers import AutoConfig
-
-            model = cfg.rollout.model
-            student_config = AutoConfig.from_pretrained(
-                model.model_path,
-                trust_remote_code=model.get("trust_remote_code", False),
-            )
-            vocab_size = student_config.get_text_config().vocab_size
-            if any(
-                endpoint.model_info.vocab_size != vocab_size for endpoint in endpoints
-            ):
-                raise ValueError(
-                    f"Teacher output vocabulary sizes must match Student size {vocab_size}"
-                )
         self.student_policy_version = "0"
+
+    def validate_prompt(self, prompt_ids: Sequence[int]) -> None:
+        """Reject out-of-vocabulary IDs in the input to a new trajectory."""
+        if valid_response_length(prompt_ids, self.vocab_size) != len(prompt_ids):
+            raise ValueError(f"Expected Student prompt IDs in [0, {self.vocab_size})")
 
     def request(
         self,
@@ -154,7 +170,44 @@ class RolloutTeacherScorer:
 
     async def score_agent_output(self, output, context: SampleContext | None = None):
         """Score trainable turns independently using their actual private context."""
-        turns = getattr(output, "single_turn_outputs", [output])
+        from rlinf.workers.agent.agent_loop import MultiAgentLoopOutput
+
+        dynamic = isinstance(output, MultiAgentLoopOutput)
+        turns = output.single_turn_outputs if dynamic else [output]
+        tainted = set()
+        previous = None
+        for turn in turns:
+            parents = turn.training_dependencies
+            if parents is None:
+                parents = () if previous is None else (previous,)
+            if any(id(parent) in tainted for parent in parents) or (
+                previous is not None
+                and valid_response_length(turn.prompt_ids, self.vocab_size)
+                != len(turn.prompt_ids)
+            ):
+                tainted.add(id(turn))
+                turn.extra_fields["not_training"] = True
+            else:
+                self.validate_prompt(turn.prompt_ids)
+                length = valid_response_length(turn.response_ids, self.vocab_size)
+                if length < len(turn.response_ids):
+                    tainted.add(id(turn))
+                    turn.distillation_truncated = True
+                    turn.is_end = False
+                    turn.response_ids = turn.response_ids[:length]
+                    turn.response_text = self.tokenizer.decode(turn.response_ids)
+                    for key in (
+                        "response_mask",
+                        "response_logprobs",
+                        "response_topk_token_ids",
+                        "response_mc_samples",
+                    ):
+                        value = getattr(turn, key)
+                        if value is not None:
+                            setattr(turn, key, value[:length])
+                    if dynamic and not length:
+                        turn.extra_fields["not_training"] = True
+            previous = turn
 
         async def score_turn(index, turn):
             if turn.extra_fields.get("not_training", False):
@@ -228,7 +281,30 @@ class RolloutTeacherScorer:
         request = self.request(
             ids, mask, selected_token_ids=selected, context=context, **kwargs
         )
-        target = await self.client.score(request)
+        if any(mask):
+            target = await self.client.score(request)
+        else:
+            # Dense rollout keeps the original group size for task advantages.
+            # Empty rows have no target positions and require no engine request.
+            info = self.client.endpoints[request.teacher_key][0].model_info
+            request.validate(self.vocab_size)
+            width = request.width(self.vocab_size)
+            full = request.target_format == "full"
+            target = TeacherTargets(
+                request.request_id,
+                request.teacher_key,
+                info.model_fingerprint,
+                request.target_format,
+                request.student_policy_version,
+                None if full else torch.zeros((len(ids), width), dtype=torch.long),
+                torch.zeros((len(ids), width), dtype=torch.float32),
+                torch.zeros(len(ids), dtype=torch.bool),
+                teacher_padding_logprob=torch.full(
+                    (len(ids),), -torch.inf, dtype=torch.float32
+                )
+                if request.topk in (-1, self.vocab_size)
+                else None,
+            )
         target.context = context
         target.behavior_logprobs = behavior
         return target
@@ -244,6 +320,7 @@ class RolloutTeacherScorer:
         mc_samples=None,
     ) -> TeacherTargets:
         """Score a completed reasoning sequence."""
+        self.validate_prompt(prompt_ids)
         return await self._score(
             prompt_ids + response_ids,
             [False] * len(prompt_ids) + [True] * len(response_ids),

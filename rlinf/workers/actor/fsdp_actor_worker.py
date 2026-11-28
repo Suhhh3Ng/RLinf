@@ -602,14 +602,14 @@ class FSDPActor(FSDPModelManager, Worker):
 
     def configure_teacher(self, endpoints, student_policy_version="0"):
         """Keep serializable endpoints for the update-preparation phase."""
-        from rlinf.workers.teacher.backend import tokenizer_fingerprint
+        from rlinf.workers.teacher.backend import validate_student_vocab
 
-        fingerprint = tokenizer_fingerprint(self.tokenizer)
-        if any(
-            fingerprint != endpoint.model_info.tokenizer_fingerprint
-            for endpoint in endpoints
-        ):
-            raise ValueError("Actor and Teacher tokenizer mappings must match")
+        _, self._distillation_vocab_size = validate_student_vocab(
+            self.tokenizer,
+            self.model.config.get_text_config().vocab_size,
+            endpoints,
+            self.distillation_plan.topk,
+        )
         self._teacher_endpoints = endpoints
         self._student_policy_version = student_policy_version
 

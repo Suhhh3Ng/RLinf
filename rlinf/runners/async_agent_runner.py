@@ -347,6 +347,11 @@ class AsyncAgentRunner(AgentRunner):
         self.rollout_buffer.load_checkpoint(
             os.path.join(self.cfg.runner.resume_dir, "data"),
             start_step=self.global_steps,
+            distillation_manifest=(
+                self.teacher_runtime.manifest
+                if self.teacher_runtime is not None
+                else None
+            ),
         ).wait()
 
     def init_actor_critic_workers(self):

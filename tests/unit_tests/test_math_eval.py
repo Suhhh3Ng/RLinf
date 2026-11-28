@@ -15,6 +15,7 @@
 import asyncio
 import csv
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -28,6 +29,7 @@ from examples.reasoning.eval_math import (
     _rollout_layout,
     _score,
     _write_summary,
+    main,
 )
 from rlinf.data.datasets.reasoning.math_prompt import format_dapo_math_prompt
 
@@ -53,6 +55,33 @@ def test_math500_scores_equivalent_latex():
         True,
     )
     assert not _score(r"\boxed{9}", "7", "MATH-500")
+
+
+def test_math500_missing_dependency_fails_before_engine(monkeypatch):
+    from types import SimpleNamespace
+
+    from omegaconf import OmegaConf
+
+    monkeypatch.setitem(sys.modules, "math_verify", None)
+    monkeypatch.setitem(
+        sys.modules,
+        "sglang",
+        SimpleNamespace(Engine=lambda **_: pytest.fail("Engine was created")),
+    )
+    cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "reasoning_eval", "max_steps": -1},
+            "rollout": {"rollout_backend": "sglang"},
+            "algorithm": {"group_size": 1},
+            "data": {"dataset_name": "MATH-500", "val_rollout_batch_size": None},
+        }
+    )
+    with pytest.raises(ImportError, match="uv pip install math-verify"):
+        main.__wrapped__(cfg)
+    with pytest.raises(ImportError, match="uv pip install math-verify"):
+        asyncio.run(_evaluate(None, None, cfg, [], {}, None, 1))
+    assert _score(r"\boxed{7}", "7", "AIME2026")
+    assert _grade("Answer: -1", "-1", "DAPO-17K") == (True, True)
 
 
 def test_boxed_math_prompt_preserves_the_problem():
@@ -83,7 +112,7 @@ def test_math_final_answer_format():
     assert not _has_boxed_answer(r"\boxed{2} then \boxed{3")
 
 
-def test_grouped_eval_keeps_tail_and_scores_per_question(tmp_path):
+def test_grouped_eval_keeps_tail_and_scores_per_question(tmp_path, monkeypatch):
     import pyarrow as pa
     import pyarrow.parquet as pq
     from omegaconf import OmegaConf
@@ -177,6 +206,146 @@ def test_grouped_eval_keeps_tail_and_scores_per_question(tmp_path):
     assert json.loads((tmp_path / "summary.json").read_text()) == summaries
     with (tmp_path / "summary.csv").open() as stream:
         assert [row["model"] for row in csv.DictReader(stream)] == ["base", "step160"]
+
+    cfg.runner.update(
+        {
+            "task_type": "reasoning_eval",
+            "experiment_name": "base",
+            "output_dir": str(tmp_path),
+        }
+    )
+    cfg.rollout.rollout_backend = "sglang"
+    cfg.rollout.model = {"model_path": "unused"}
+    cfg.algorithm.sampling_params = {"do_sample": True}
+    published = tmp_path / "base" / "AIME2026.jsonl"
+    published.parent.mkdir()
+    output.rename(published)
+    monkeypatch.setattr(
+        "rlinf.models.tokenization.hf.hf_tokenizer", lambda *args, **kwargs: tokenizer
+    )
+    for missing in (("json", "csv"), ("csv",), ("json",)):
+        for summary in summaries:
+            _write_summary(tmp_path, summary)
+        for suffix in missing:
+            file = tmp_path / f"summary.{suffix}"
+            if len(missing) == 2:
+                file.unlink()
+            elif suffix == "json":
+                file.write_text(json.dumps(summaries[1:]), encoding="utf-8")
+            else:
+                header, *remaining = file.read_text().splitlines()
+                step160 = next(row for row in remaining if row.startswith("step160,"))
+                file.write_text(header + "\n" + step160 + "\n", encoding="utf-8")
+        main.__wrapped__(cfg)
+        reported = json.loads((tmp_path / "summary.json").read_text())
+        assert reported.count(summaries[0]) == 1
+        if len(missing) == 1:
+            assert reported.count(summaries[1]) == 1
+        with (tmp_path / "summary.csv").open() as stream:
+            assert [row["model"] for row in csv.DictReader(stream)].count("base") == 1
+        with pytest.raises(FileExistsError):
+            main.__wrapped__(cfg)
+    (tmp_path / "summary.json").unlink()
+    published.write_text(json.dumps(records[0]) + "\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="expected 3 complete questions"):
+        main.__wrapped__(cfg)
+    assert json.loads(published.read_text()) == records[0]
+
+
+def test_jsonl_publish_cleans_up_and_never_overwrites(tmp_path, monkeypatch):
+    from omegaconf import OmegaConf
+
+    cfg = OmegaConf.create(
+        {
+            "data": {
+                "dataset_name": "AIME2026",
+                "prompt_key": "problem",
+                "answer_key": "answer",
+                "val_rollout_batch_size": 1,
+                "apply_chat_template": False,
+                "prompt_suffix": "",
+                "max_prompt_length": 16,
+            },
+            "algorithm": {"group_size": 1},
+            "runner": {"max_steps": -1},
+            "rollout": {"print_outputs": False},
+        }
+    )
+
+    class Tokenizer:
+        def encode(self, _):
+            return [1]
+
+        def decode(self, ids, **kwargs):
+            return r"\boxed{7}"
+
+        def convert_tokens_to_ids(self, _):
+            return None
+
+    async def run():
+        gate = asyncio.Event()
+        waiting = 0
+
+        class Engine:
+            async def async_generate(
+                self, *, input_ids, sampling_params, routed_dp_rank
+            ):
+                nonlocal waiting
+                waiting += 1
+                if waiting == 2:
+                    gate.set()
+                await gate.wait()
+                return [
+                    {
+                        "output_ids": [2],
+                        "meta_info": {
+                            "completion_tokens": 1,
+                            "finish_reason": {"type": self.finish},
+                        },
+                    }
+                    for _ in input_ids
+                ]
+
+        engine = Engine()
+        result = tmp_path / "scores.jsonl"
+        rows = [{"problem": "A", "answer": 7}, {"problem": "B", "answer": 7}]
+
+        async def evaluate():
+            return await _evaluate(engine, Tokenizer(), cfg, rows, {}, result, 1)
+
+        gate.set()
+        engine.finish = "abort"
+        with pytest.raises(RuntimeError, match="aborted"):
+            await evaluate()
+        assert not list(tmp_path.iterdir())
+
+        engine.finish = "stop"
+        with monkeypatch.context() as patch:
+
+            def reject_link(*_):
+                raise OSError("hard links unavailable")
+
+            patch.setattr("examples.reasoning.eval_math.os.link", reject_link)
+            with pytest.raises(OSError, match="hard links unavailable"):
+                await evaluate()
+        assert not list(tmp_path.iterdir())
+
+        waiting = 0
+        gate.clear()
+        results = await asyncio.gather(evaluate(), evaluate(), return_exceptions=True)
+        assert sum(isinstance(value, FileExistsError) for value in results) == 1
+        (metrics,) = [value for value in results if isinstance(value, dict)]
+        assert metrics["questions"] == 2
+        assert [
+            json.loads(line)["index"] for line in result.read_text().splitlines()
+        ] == [0, 1]
+        assert list(tmp_path.iterdir()) == [result]
+        original = result.read_bytes()
+        with pytest.raises(FileExistsError):
+            await evaluate()
+        assert result.read_bytes() == original
+
+    asyncio.run(run())
 
 
 def test_math_eval_presets_match_opd_rollout():

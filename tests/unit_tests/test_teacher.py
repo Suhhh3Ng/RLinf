@@ -29,7 +29,12 @@ import torch
 
 from rlinf.algorithms.distillation.config import TeacherModelConfig
 from rlinf.data.schema.distillation import TeacherScoreRequest, teacher_targets_to_batch
-from rlinf.workers.teacher.backend import TeacherModelInfo, tokenizer_fingerprint
+from rlinf.workers.teacher.backend import (
+    TeacherModelInfo,
+    tokenizer_fingerprint,
+    tokenizer_vocab_mapping,
+    validate_student_vocab,
+)
 from rlinf.workers.teacher.client import TeacherClient, TeacherEndpoint
 from rlinf.workers.teacher.sglang_backend import SGLangTeacherBackend
 from rlinf.workers.teacher.vllm_backend import VLLMTeacherBackend
@@ -54,7 +59,9 @@ class TestTeacher(unittest.TestCase):
     def setUp(self):
         # No inference engine is initialized; exercise the real protocol adapter.
         self.backend = VLLMTeacherBackend(TeacherModelConfig("unused"), "default")
-        self.backend.info = TeacherModelInfo("model", "tokenizer", 5, 32)
+        self.backend.info = TeacherModelInfo(
+            "model", "tokenizer", 5, 32, "tokenizer", 5
+        )
         self.probs = torch.tensor(
             [[0.1, 0.2, 0.3, 0.25, 0.15], [0.3, 0.2, 0.1, 0.15, 0.25]]
         )
@@ -114,6 +121,30 @@ class TestTeacher(unittest.TestCase):
             info = backend.load_model_info()
             self.assertEqual(tokenizer_fingerprint(raw), info.tokenizer_fingerprint)
             self.assertEqual(tokenizer_fingerprint(actor), info.tokenizer_fingerprint)
+            self.assertEqual(info.effective_vocab_size, 5)
+            endpoint = TeacherEndpoint("http://unused", "default", info)
+            raw.eos_token = "t3"
+            raw.chat_template = "{{ messages[0].content }}"
+            self.assertEqual(
+                validate_student_vocab(raw, 5, [endpoint], 5),
+                (info.vocab_mapping_fingerprint, 5),
+            )
+            with self.assertRaisesRegex(ValueError, "output head"):
+                validate_student_vocab(raw, 4, [endpoint], 5)
+            with self.assertRaisesRegex(ValueError, "top-k"):
+                validate_student_vocab(raw, 8, [endpoint], 6)
+            reordered = PreTrainedTokenizerFast(
+                tokenizer_object=Tokenizer(
+                    WordLevel({"t0": 1, "t1": 0, "t2": 2, "t3": 3, "t4": 4})
+                )
+            )
+            with self.assertRaisesRegex(ValueError, "identical Student and Teacher"):
+                validate_student_vocab(reordered, 8, [endpoint], 1)
+            gapped = SimpleNamespace(
+                get_vocab=lambda: {"t0": 0, "t2": 2}, get_added_vocab=dict
+            )
+            with self.assertRaisesRegex(ValueError, "contiguous tokenizer IDs"):
+                tokenizer_vocab_mapping(gapped, 8)
             self.assertIsNone(raw.pad_token)
             raw.pad_token = "t3"
             self.assertNotEqual(tokenizer_fingerprint(raw), info.tokenizer_fingerprint)
@@ -125,18 +156,24 @@ class TestTeacher(unittest.TestCase):
         from rlinf.workers.teacher.scoring import select_rollout_topk
 
         rows = [
-            [(-0.1, 7, None), (-0.3, 2, None), (-0.2, 1, None)],
-            [(-0.1, 7, None), (-0.4, 0, None), (-0.2, 2, None)],
+            [(-0.1, 7, None), (-0.2, 1, None), (-0.3, 2, None)],
+            [(-0.1, 7, None), (-0.2, 2, None), (-0.4, 0, None)],
         ]
-        self.assertEqual(select_rollout_topk(rows, 2, 2), ((7, 1), (7, 2)))
+        self.assertEqual(select_rollout_topk(rows, 2, 2, 5, 3), ((1, 2), (2, 0)))
         vllm_rows = [
-            {i: SimpleNamespace(logprob=lp) for lp, i, _ in row} for row in rows
+            {
+                i: SimpleNamespace(logprob=lp, rank=rank)
+                for rank, (lp, i, _) in reversed(list(enumerate(row, start=1)))
+            }
+            for row in rows
         ]
-        self.assertEqual(select_rollout_topk(vllm_rows, 2, 2), ((7, 1), (7, 2)))
+        for row in vllm_rows:
+            row[4] = SimpleNamespace(logprob=-0.15, rank=4)
+        self.assertEqual(select_rollout_topk(vllm_rows, 2, 2, 5, 3), ((1, 2), (2, 0)))
         with self.assertRaisesRegex(ValueError, "response length"):
-            select_rollout_topk(rows, 3, 2)
-        with self.assertRaisesRegex(ValueError, "unique model-output"):
-            select_rollout_topk([[(-0.1, 7), (-0.2, 7)]], 1, 2)
+            select_rollout_topk(rows, 3, 2, 5, 3)
+        with self.assertRaisesRegex(ValueError, "valid Student top-k IDs"):
+            select_rollout_topk([[(-0.1, 1), (-0.2, 1)]], 1, 2, 5, 3)
 
     def test_text_metadata_for_flat_and_composite_models(self):
         from omegaconf import OmegaConf
@@ -149,7 +186,8 @@ class TestTeacher(unittest.TestCase):
             ViTConfig,
         )
 
-        from rlinf.workers.teacher.scoring import rollout_topk_count
+        from rlinf.algorithms.distillation.config import build_distillation_plan
+        from rlinf.workers.teacher.scoring import rollout_vocabulary
 
         text_config = GPT2Config(vocab_size=8, n_positions=64)
         configs = (
@@ -188,7 +226,12 @@ class TestTeacher(unittest.TestCase):
                         self.assertEqual(info.vocab_size, 8)
                         self.assertEqual(backend.model_vocab_size, 8)
                         self.assertEqual(info.max_context_length, 64)
-                    self.assertEqual(rollout_topk_count(cfg), 2)
+                    self.assertEqual(
+                        rollout_vocabulary(
+                            cfg, tokenizer, build_distillation_plan(cfg)
+                        ),
+                        (5, 5),
+                    )
 
     def test_sglang_chunked_position_scores_preserve_model_probabilities(self):
         try:
@@ -224,6 +267,62 @@ class TestTeacher(unittest.TestCase):
             torch.cat([torch.tensor(v) for v in values]), expected
         )
 
+    def test_mc_sampler_uses_stable_full_head_logprobs_without_topk(self):
+        import pytest
+
+        pytest.importorskip("sglang", minversion="0.5.12.post1")
+        from sglang.srt.layers import sampler as sgl_sampler
+
+        from rlinf.hybrid_engines.sglang.common.mc_sampler import MCSampler
+
+        raw = torch.tensor([[0.0, 1.0, 200.0], [0.0, 200.0, 1.0]])
+        args = SimpleNamespace(
+            enable_nan_detection=False,
+            rl_on_policy_target=None,
+            enable_deterministic_inference=False,
+            sampling_backend="pytorch",
+        )
+        with (
+            patch.object(sgl_sampler, "get_global_server_args", return_value=args),
+            patch.object(
+                sgl_sampler,
+                "get_tp_group",
+                return_value=SimpleNamespace(device_group=None),
+            ),
+            patch.object(sgl_sampler, "is_dp_attention_enabled", return_value=False),
+        ):
+            sampler = MCSampler(4, 2)
+        sampling = SimpleNamespace(
+            is_all_greedy=False,
+            need_top_p_sampling=False,
+            need_top_k_sampling=False,
+            need_min_p_sampling=False,
+            temperatures=torch.ones(2, 1),
+            sampling_seed=None,
+            has_custom_logit_processor=False,
+            device=raw.device,
+            grammars=None,
+        )
+        output = SimpleNamespace(next_token_logits=raw.clone(), customized_info=None)
+        with patch("torch.multinomial", wraps=torch.multinomial) as draws:
+            emitted = sampler(
+                output, sampling, True, [0, 0], [None, None], torch.zeros(2)
+            )
+        self.assertEqual(emitted.tolist(), [2, 1])
+        weights = raw[:, :2].double().softmax(-1).float()
+        torch.testing.assert_close(draws.call_args.args[0], weights)
+        self.assertTrue(draws.call_args.kwargs["replacement"])
+        expected = raw.double().log_softmax(-1).float()
+        extra_ids = torch.tensor(output.customized_info["mc_extra_ids"])
+        torch.testing.assert_close(
+            torch.tensor(output.customized_info["mc_extra_logprobs"]),
+            expected.gather(-1, extra_ids),
+        )
+        torch.testing.assert_close(
+            output.next_token_logprobs,
+            expected.gather(-1, emitted.long()[:, None]).squeeze(-1),
+        )
+
     def test_scoring_budget_includes_intermediate_objects(self):
         backend = VLLMTeacherBackend(
             TeacherModelConfig(
@@ -231,18 +330,23 @@ class TestTeacher(unittest.TestCase):
             ),
             "default",
         )
-        backend.info = TeacherModelInfo("model", "tokenizer", 150000, 32)
+        backend.info = TeacherModelInfo(
+            "model", "tokenizer", 150000, 32, "tokenizer", 150000
+        )
         selected = request(2, ((0, 0), (4, 0), (2, 3)))
         with self.assertRaisesRegex(ValueError, "scoring payload"):
-            backend.validate_request(selected)
+            backend.check_payload_budget(selected, 150000, selected_prefill=True)
         with self.assertRaisesRegex(ValueError, "scoring payload"):
-            backend.validate_request(request(-1))
+            backend.check_payload_budget(request(-1), 150000)
 
     def test_topk_scoring_budget_covers_long_native_prefill(self):
         backend = SGLangTeacherBackend(TeacherModelConfig("unused"), "default")
-        backend.info = TeacherModelInfo("model", "tokenizer", 248320, 10241)
-        backend.validate_request(
-            replace(request(64), input_ids=(1,) * 10240, response_mask=(True,) * 10240)
+        backend.info = TeacherModelInfo(
+            "model", "tokenizer", 248320, 10241, "tokenizer", 248320
+        )
+        backend.check_payload_budget(
+            replace(request(64), input_ids=(1,) * 10240, response_mask=(True,) * 10240),
+            64,
         )
 
     def test_selected_scores_use_original_prefixes_and_bounded_output(self):
@@ -469,8 +573,10 @@ class TestTeacher(unittest.TestCase):
                         prompt_logprobs=[None]
                         + [
                             {
-                                i: SimpleNamespace(logprob=value)
-                                for i, value in row_scores(row, count).items()
+                                i: SimpleNamespace(logprob=value, rank=rank)
+                                for rank, (i, value) in enumerate(
+                                    row_scores(row, count).items(), 1
+                                )
                             }
                             for row in model_logprobs
                         ]
@@ -544,7 +650,14 @@ class TestTeacher(unittest.TestCase):
             backend.model_vocab_size = 8
             backend.engine = engine
             backend.supports_position_scores = True
-            for req in (request(-1), request(2), request(2, ((0, 0), (7, 5), (6, 0)))):
+            selected = ((0,) * 5, (4, 3, 0, 2, 1), (1, 0, 4, 3, 2))
+            for req in (
+                request(-1),
+                request(5),
+                request(5, selected),
+                request(2),
+                request(2, ((0, 0), (4, 3), (2, 0))),
+            ):
                 with (
                     self.subTest(backend=backend_cls.__name__, request=req),
                     patch.dict(sys.modules, modules),
@@ -553,18 +666,24 @@ class TestTeacher(unittest.TestCase):
                     target = asyncio.run(backend.score(req))
                     ids = target.token_ids[1:] if target.token_ids is not None else None
                     expected = (
-                        model_logprobs
+                        model_logprobs[..., :5]
                         if ids is None
                         else model_logprobs.gather(-1, ids)
                     )
                     torch.testing.assert_close(target.logprobs[1:], expected)
-                    self.assertEqual(
-                        calls,
-                        [[1], [1, 3]]
-                        if backend_cls is VLLMTeacherBackend
-                        and req.selected_token_ids is not None
-                        else [[1, 3, 2]],
-                    )
+                    if req.topk in (-1, 5):
+                        self.assertEqual(calls, [[1, 3, 2]])
+                        torch.testing.assert_close(
+                            target.teacher_padding_logprob[1:],
+                            model_logprobs[:, 5:].logsumexp(-1),
+                        )
+                    elif req.selected_token_ids is None:
+                        self.assertEqual(calls, [[1, 3, 2]] * 2)
+                        self.assertEqual(ids.tolist(), [[4, 3], [0, 1]])
+                    elif backend_cls is VLLMTeacherBackend:
+                        self.assertEqual(calls, [[1], [1, 3]])
+                    else:
+                        self.assertEqual(calls, [[1, 3, 2]])
                     if req.topk != -1:
                         self.assertTrue((target.logprobs[1:].exp().sum(-1) < 1).all())
                     for mode in ("forward_kl_topk_tail", "reverse_kl_topk_tail"):
@@ -577,6 +696,12 @@ class TestTeacher(unittest.TestCase):
                                 topk=req.topk,
                                 topk_source="student",
                                 use_policy_gradient=False,
+                            ),
+                            effective_vocab_size=5,
+                            teacher_padding_logprob=(
+                                target.teacher_padding_logprob[1:]
+                                if req.topk in (-1, 5)
+                                else None
                             ),
                         )
                         torch.testing.assert_close(
@@ -603,6 +728,56 @@ class TestTeacher(unittest.TestCase):
         target = self.backend.normalize(request(2), self.rows)
         self.assertEqual(target.token_ids[1:].tolist(), [[2, 3], [0, 4]])
         self.assertLess(target.logprobs[1].exp().sum().item(), 1)
+
+    def test_vllm_topk_expands_only_when_needed_and_checks_budget(self):
+        calls = []
+
+        class Engine:
+            padding_first = True
+
+            async def generate(self, prompt, params, request_id):
+                calls.append(params.prompt_logprobs)
+                scores = torch.tensor(
+                    [0.29, 0.2, 0.1, 0.41]
+                    if self.padding_first
+                    else [0.45, 0.3, 0.1, 0.15]
+                ).log()
+                ranking = scores.argsort(descending=True).tolist()
+                row = {
+                    i: SimpleNamespace(logprob=float(scores[i]), rank=rank)
+                    for rank, i in enumerate(ranking, 1)
+                    if i == 2 or rank <= params.prompt_logprobs
+                }
+                yield SimpleNamespace(prompt_logprobs=[None, row])
+
+        config = TeacherModelConfig("unused", inference={"max_payload_bytes": 1900})
+        backend = VLLMTeacherBackend(config, "default")
+        backend.info = replace(self.backend.info, vocab_size=4, effective_vocab_size=3)
+        backend.engine = Engine()
+        req = replace(request(2), input_ids=(0, 2), response_mask=(False, True))
+        modules = {
+            "vllm": SimpleNamespace(SamplingParams=SimpleNamespace),
+            "vllm.inputs": SimpleNamespace(TokensPrompt=dict),
+        }
+        with patch.dict(sys.modules, modules):
+            with self.assertRaisesRegex(ValueError, r"width 3.*2096.*1900"):
+                asyncio.run(backend.score(req))
+            self.assertEqual(calls, [2])
+            calls.clear()
+            backend.engine.padding_first = False
+            result = asyncio.run(backend.score(req))
+            self.assertEqual(result.token_ids[1].tolist(), [0, 1])
+            self.assertEqual(calls, [2])
+            calls.clear()
+            for k in (-1, 3):
+                with self.assertRaisesRegex(ValueError, r"width 4.*1900"):
+                    asyncio.run(backend.score(replace(req, topk=k)))
+            self.assertEqual(calls, [])
+            backend.config = TeacherModelConfig("unused")
+            backend.engine.padding_first = True
+            result = asyncio.run(backend.score(req))
+            self.assertEqual(result.token_ids[1].tolist(), [0, 1])
+            self.assertEqual(calls, [2, 3])
 
     def test_student_ids_need_not_be_teacher_topk(self):
         ids = ((0, 0), (4, 0), (2, 3))
@@ -694,7 +869,7 @@ class TestTeacherClient(unittest.IsolatedAsyncioTestCase):
         self.endpoint = TeacherEndpoint(
             f"http://127.0.0.1:{port}",
             "default",
-            TeacherModelInfo("model", "tokenizer", 5, 32),
+            TeacherModelInfo("model", "tokenizer", 5, 32, "tokenizer", 5),
         )
 
     async def asyncTearDown(self):
@@ -784,6 +959,7 @@ class TestTeacherClient(unittest.IsolatedAsyncioTestCase):
         )
         scorer.client = TeacherClient([self.endpoint], remember_completed=False)
         scorer.fingerprint, scorer.teacher_key = "tokenizer", "default"
+        scorer.vocab_size = 5
         result = {
             "output_ids": [3, 2],
             "meta_info": {
@@ -821,6 +997,7 @@ class TestTeacherClient(unittest.IsolatedAsyncioTestCase):
         scorer.plan = DistillationPlan(enabled=True, topk=2, need_rollout_topk=True)
         scorer.client = TeacherClient([self.endpoint])
         scorer.fingerprint = "tokenizer"
+        scorer.vocab_size = 5
         scorer.teacher_key = "default"
         scorer.student_policy_version = "step-0"
         try:
@@ -836,11 +1013,13 @@ class TestTeacherClient(unittest.IsolatedAsyncioTestCase):
                     assert kwargs["top_logprobs_num"] == 2
                     assert kwargs["return_logprob"] is True
                     return {
-                        "output_ids": [3, 2],
+                        "output_ids": [3, 2, 5, 3],
                         "meta_info": {
                             "finish_reason": {"type": "stop"},
                             "output_top_logprobs": [
                                 [(-0.1, 4, None), (-0.2, 0, None)],
+                                [(-0.1, 2, None), (-0.2, 3, None)],
+                                [(-0.1, 1, None), (-0.2, 2, None)],
                                 [(-0.1, 2, None), (-0.2, 3, None)],
                             ],
                         },
@@ -862,7 +1041,13 @@ class TestTeacherClient(unittest.IsolatedAsyncioTestCase):
             target = group.teacher_targets[0]
             self.assertEqual(target.token_ids[1:].tolist(), [[4, 0], [2, 3]])
             self.assertEqual(target.student_policy_version, "step-0")
-            turn = SimpleNamespace(
+            from rlinf.data.schema.reasoning_results import RolloutResult
+            from rlinf.workers.agent.agent_loop import AgentLoopOutput
+
+            result = RolloutResult.from_sglang_seq_group(group, return_logprobs=False)
+            self.assertEqual(result.response_ids, [[3, 2]])
+            self.assertEqual(result.is_end, [False])
+            turn = AgentLoopOutput(
                 prompt_ids=[1],
                 response_ids=[3, 2],
                 response_mask=[True, False],
@@ -877,6 +1062,64 @@ class TestTeacherClient(unittest.IsolatedAsyncioTestCase):
                 await scorer.score_sequence([1], [3, 2], "sample")
         finally:
             await scorer.close()
+
+    async def test_agent_truncation_respects_branch_dependencies(self):
+        from rlinf.algorithms.distillation.config import DistillationPlan
+        from rlinf.workers.agent.agent_loop import (
+            AgentLoopOutput,
+            MultiAgentLoopOutput,
+            MultiAgentLoopWorker,
+        )
+        from rlinf.workers.teacher.scoring import RolloutTeacherScorer
+
+        scorer = object.__new__(RolloutTeacherScorer)
+        scorer.plan = DistillationPlan(enabled=True, separate_async=True, mc_k=4)
+        scorer.client = TeacherClient([self.endpoint], remember_completed=False)
+        self.addAsyncCleanup(scorer.close)
+        scorer.fingerprint, scorer.teacher_key = "tokenizer", "default"
+        scorer.vocab_size = 5
+        scorer.tokenizer = SimpleNamespace(decode=lambda ids: str(ids))
+
+        def turn(tokens, parents=None):
+            return AgentLoopOutput(
+                [1],
+                tokens,
+                response_mask=[True] * len(tokens),
+                response_logprobs=[-1.0] * len(tokens),
+                response_mc_samples=[
+                    ([token, 1, 2, 3], [-1.0] * 4) for token in tokens
+                ],
+                is_end=True,
+                training_dependencies=parents,
+            )
+
+        planner = turn([3, 2], ())
+        branch_a = turn([3, 2, 5, 3], (planner,))
+        branch_b = turn([3, 2], (planner,))
+        joined = turn([3, 2], (planner, branch_a, branch_b))
+        chained = turn([3, 2], (joined,))
+        empty = turn([5, 3], ())
+        linear = turn([3, 2])
+        independent = turn([3, 2], ())
+        output = MultiAgentLoopOutput(
+            [planner, branch_a, branch_b, joined, chained, empty, linear, independent]
+        )
+        await scorer.score_agent_output(output)
+        self.assertEqual(branch_a.response_ids, [3, 2])
+        self.assertEqual(branch_a.response_logprobs, [-1.0, -1.0])
+        self.assertEqual(len(branch_a.response_mc_samples), 2)
+        self.assertEqual(branch_a.response_mask, [True, True])
+        for dropped in (joined, chained, empty, linear):
+            self.assertTrue(dropped.extra_fields["not_training"])
+            self.assertIsNone(dropped.teacher_targets)
+        worker = object.__new__(MultiAgentLoopWorker)
+        worker.print_outputs = False
+        worker.return_logprobs = True
+        result = worker.get_rollout_result([output], None, None, None, {})
+        self.assertEqual(result.num_sequence, 4)
+        batch = result.to_actor_batch()
+        self.assertEqual(batch["is_end"].tolist(), [True, False, True, True])
+        self.assertEqual(batch["distillation_behavior_logprobs"][1].shape, (3, 4))
 
     async def test_mixed_teacher_routing_retry_and_order(self):
         code = TeacherEndpoint(
@@ -919,13 +1162,16 @@ class TestTeacherClient(unittest.IsolatedAsyncioTestCase):
         scorer.plan = DistillationPlan(enabled=True, teacher_keys=("code", "default"))
         scorer.teacher_key = None
         scorer.fingerprint = "tokenizer"
+        scorer.vocab_size = 5
         scorer.client = TeacherClient([self.endpoint, code])
         self.addAsyncCleanup(scorer.close)
 
+        from rlinf.workers.agent.agent_loop import AgentLoopOutput, MultiAgentLoopOutput
+
         def output():
-            return SimpleNamespace(
+            return MultiAgentLoopOutput(
                 single_turn_outputs=[
-                    SimpleNamespace(
+                    AgentLoopOutput(
                         prompt_ids=[1],
                         response_ids=[3, 2],
                         response_mask=None,
@@ -944,7 +1190,7 @@ class TestTeacherClient(unittest.IsolatedAsyncioTestCase):
         )
         for ctx, result in zip(samples, outputs, strict=True):
             first, skipped, last = result.single_turn_outputs
-            self.assertFalse(hasattr(skipped, "teacher_targets"))
+            self.assertIsNone(skipped.teacher_targets)
             self.assertEqual(first.teacher_targets.context, ctx)
             self.assertEqual(last.teacher_targets.teacher_key, ctx.teacher_key)
             self.assertEqual(last.teacher_targets.request_id, ctx.sample_id + "/2")
@@ -1014,7 +1260,7 @@ class TestTeacherHTTP(unittest.IsolatedAsyncioTestCase):
                 return {"meta_info": {"input_token_ids_logprobs": rows}}
 
         backend = SGLangTeacherBackend(TeacherModelConfig("unused"), "default")
-        backend.info = TeacherModelInfo("model", "tokenizer", 5, 32)
+        backend.info = TeacherModelInfo("model", "tokenizer", 5, 32, "tokenizer", 5)
         backend.engine = self.engine = Engine()
         backend.supports_position_scores = True
         worker = object.__new__(TeacherWorker)
@@ -1044,6 +1290,63 @@ class TestTeacherHTTP(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result.token_ids[1:].tolist(), [[4, 0], [2, 3]])
         self.assertEqual(result.valid_mask.tolist(), [False, True, True])
         torch.testing.assert_close(result.logprobs[1:], torch.full((2, 2), -2.0))
+
+    async def test_full_padding_mass_survives_http_and_packing(self):
+        from rlinf.data.schema.reasoning_results import DynamicRolloutResult
+
+        tail = 5.6e-9
+        logp = torch.tensor(
+            [value * (1 - tail) for value in (0.4, 0.3, 0.15, 0.1, 0.05)] + [tail],
+            dtype=torch.float64,
+        ).log()
+
+        async def generate(**kwargs):
+            self.assertEqual(kwargs["top_logprobs_num"], 6)
+            row = [(float(logp[i]), i, None) for i in range(6)]
+            return {
+                "meta_info": {
+                    "input_top_logprobs": [None]
+                    + [row] * (len(kwargs["input_ids"]) - 1)
+                }
+            }
+
+        self.engine.async_generate = generate
+        self.worker.backend.info = replace(self.endpoint.model_info, vocab_size=6)
+        client = TeacherClient(
+            [replace(self.endpoint, model_info=self.worker.backend.info)]
+        )
+        self.addAsyncCleanup(client.close)
+        first = await client.score(request(-1))
+        second = await client.score(
+            replace(
+                request(-1),
+                request_id="second",
+                input_ids=(1, 3, 2, 4),
+                response_mask=(False, False, False, True),
+            )
+        )
+        self.assertEqual(first.teacher_padding_logprob[0].item(), -torch.inf)
+        result = DynamicRolloutResult(
+            num_sequence=2,
+            group_size=1,
+            idx_to_traj=[0, 0],
+            input_ids=[[1, 3, 2], [1, 3, 2, 4]],
+            prompt_lengths=[1, 3],
+            response_lengths=[2, 1],
+            is_end=[False, True],
+            teacher_targets=[first, second],
+        )
+        packed = result.pack_traj_batch({}, result.to_actor_batch())
+        probability = packed["teacher_padding_logprob"][0][1:].exp()
+        self.assertTrue((probability > 0).all())
+        torch.testing.assert_close(
+            probability, torch.full((3,), tail), rtol=1e-5, atol=0
+        )
+        with self.assertRaisesRegex(ValueError, "invalid padding mass"):
+            first.validate(request(-1), 5, 5)
+        first.teacher_padding_logprob[1] = -1.0
+        with self.assertRaisesRegex(ValueError, "normalization"):
+            first.validate(request(-1), 5, 6)
 
     async def test_mismatched_scoring_ids_are_rejected_over_http(self):
         from aiohttp import ClientResponseError
@@ -1122,6 +1425,7 @@ class TestTeacherEngine(unittest.TestCase):
                 "disable_piecewise_cuda_graph": True,
                 "mem_fraction_static": 0.15,
                 "max_running_requests": 1,
+                "max_total_tokens": 256,
                 "attention_backend": "triton",
                 "sampling_backend": "pytorch",
                 "skip_tokenizer_init": True,
@@ -1134,6 +1438,7 @@ class TestTeacherEngine(unittest.TestCase):
                 "enforce_eager": True,
                 "gpu_memory_utilization": 0.15,
                 "max_num_seqs": 1,
+                "num_gpu_blocks_override": 16,
                 "enable_prefix_caching": False,
             }
         backend = backend_cls(
@@ -1151,7 +1456,8 @@ class TestTeacherEngine(unittest.TestCase):
         async def run():
             try:
                 await backend.initialize()
-                for k in (None, 4, -1):
+                vocab = backend.info.effective_vocab_size
+                for k in (None, 4, -1, vocab):
                     req = TeacherScoreRequest(
                         f"engine-{k}",
                         "sample",
@@ -1160,17 +1466,28 @@ class TestTeacherEngine(unittest.TestCase):
                         tokens,
                         (False, True, True, True, True),
                         k,
-                        tokenizer_fingerprint(tokenizer),
+                        tokenizer_vocab_mapping(tokenizer, expected.shape[-1])[0],
                     )
                     target = await backend.score(req)
                     reference = (
-                        expected
+                        expected[..., :vocab]
                         if k == -1
                         else expected.gather(-1, target.token_ids[1:])
                     )
                     torch.testing.assert_close(
                         target.logprobs[1:], reference, atol=tolerance, rtol=2e-4
                     )
+                    if k in (-1, vocab):
+                        torch.testing.assert_close(
+                            target.teacher_padding_logprob[1:],
+                            expected[..., vocab:].logsumexp(-1),
+                            atol=tolerance,
+                            rtol=2e-4,
+                        )
+                    if k == 4:
+                        torch.testing.assert_close(
+                            target.token_ids[1:], expected[..., :vocab].topk(k).indices
+                        )
                 selected = ((0, 0), (7, 8), (9, 10), (11, 12), (13, 14))
                 req = TeacherScoreRequest(
                     "engine-selected",
@@ -1180,7 +1497,7 @@ class TestTeacherEngine(unittest.TestCase):
                     tokens,
                     (False, True, True, True, True),
                     2,
-                    tokenizer_fingerprint(tokenizer),
+                    tokenizer_vocab_mapping(tokenizer, expected.shape[-1])[0],
                     selected,
                     "step-0",
                 )
@@ -1216,8 +1533,8 @@ class TestTeacherEngine(unittest.TestCase):
         asyncio.run(run())
 
 
-def create_tiny_teacher(path, architecture="gpt2"):
-    """Save a seeded random GPT-2 and local tokenizer, requiring no model download."""
+def create_tiny_teacher(path, architecture="gpt2", head_size=40):
+    """Save a seeded model with 32 effective tokens and a local tokenizer."""
     from tokenizers import Tokenizer
     from tokenizers.models import WordLevel
     from transformers import GPT2Config, GPT2LMHeadModel, PreTrainedTokenizerFast
@@ -1239,7 +1556,7 @@ def create_tiny_teacher(path, architecture="gpt2"):
 
         LlamaForCausalLM(
             LlamaConfig(
-                vocab_size=32,
+                vocab_size=head_size,
                 hidden_size=64,
                 intermediate_size=128,
                 num_hidden_layers=1,
@@ -1254,7 +1571,7 @@ def create_tiny_teacher(path, architecture="gpt2"):
     else:
         GPT2LMHeadModel(
             GPT2Config(
-                vocab_size=32,
+                vocab_size=head_size,
                 n_positions=64,
                 n_embd=32,
                 n_layer=1,

@@ -68,9 +68,9 @@ class TeacherWorker(Worker):
             info = await self.backend.initialize()
             mode = self.loss_config.canonical_loss_mode
             topk = self.loss_config.topk if "topk" in mode else None
-            if topk is not None and topk > info.vocab_size:
+            if topk is not None and topk > info.effective_vocab_size:
                 raise ValueError(
-                    f"Teacher topk must not exceed model output vocabulary size {info.vocab_size}, got {topk}"
+                    f"Expected Teacher top-k at most {info.effective_vocab_size}, got {topk}"
                 )
             selected = None
             version = None
@@ -91,7 +91,7 @@ class TeacherWorker(Worker):
                 (0, 0),
                 (False, True),
                 topk,
-                info.tokenizer_fingerprint,
+                info.vocab_mapping_fingerprint,
                 selected,
                 version,
                 mc_k=self.loss_config.mc_k,
@@ -181,6 +181,11 @@ class TeacherWorker(Worker):
         for key in ("token_ids", "logprobs", "valid_mask"):
             if data[key] is not None:
                 data[key] = data[key].tolist()
+        if result.teacher_padding_logprob is not None:
+            data["teacher_padding_logprob"] = [
+                None if value == float("-inf") else value
+                for value in result.teacher_padding_logprob.tolist()
+            ]
         return web.json_response(data)
 
     async def stop(self) -> None:

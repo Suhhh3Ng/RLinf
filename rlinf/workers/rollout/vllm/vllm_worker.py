@@ -59,10 +59,22 @@ class VLLMWorker(Worker):
         self._return_logprobs = self._cfg.rollout.return_logprobs
         self._sampling_params = self._get_sampling_params_from_config()
         self._tokenizer = self._load_tokenizer()
-        from rlinf.workers.teacher.scoring import rollout_topk_count
+        from rlinf.algorithms.distillation.config import build_distillation_plan
+        from rlinf.workers.teacher.scoring import rollout_vocabulary
 
-        self._student_topk_count = rollout_topk_count(self._cfg)
+        plan = build_distillation_plan(self._cfg)
+        _, self._student_topk_count = (
+            rollout_vocabulary(self._cfg, self._tokenizer, plan)
+            if plan.enabled
+            else (None, 0)
+        )
         if self._student_topk_count:
+            limit = self._cfg.rollout.vllm.get("max_logprobs", self._student_topk_count)
+            if limit != -1 and limit < self._student_topk_count:
+                raise ValueError(
+                    f"Student top-k requires {self._student_topk_count} vLLM logprobs, "
+                    f"configured limit is {limit}"
+                )
             self._sampling_params.logprobs = self._student_topk_count
         self._vllm_engine = None
         self._async_engine = None
@@ -427,6 +439,10 @@ class VLLMWorker(Worker):
         self._teacher_scorer.student_policy_version = student_policy_version
 
     async def _async_generate_group(self, seq_group_info: SeqGroupInfo) -> SeqGroupInfo:
+        scorer = getattr(self, "_teacher_scorer", None)
+        if scorer is not None:
+            scorer.validate_prompt(seq_group_info.input_ids)
+
         async def generate_with_idx(
             idx: int,
             input_ids: list[int],
@@ -495,9 +511,21 @@ class VLLMWorker(Worker):
             )
         ]
         teacher_tasks = []
-        scorer = getattr(self, "_teacher_scorer", None)
         for future in asyncio.as_completed(tasks):
             idx, request_output = await future
+            if scorer is not None:
+                from rlinf.workers.teacher.scoring import valid_response_length
+
+                completion = request_output.outputs[0]
+                length = valid_response_length(completion.token_ids, scorer.vocab_size)
+                if length < len(completion.token_ids):
+                    seq_group_info.truncated_indices.add(idx)
+                    completion.token_ids = completion.token_ids[:length]
+                    completion.text = self._tokenizer.decode(
+                        completion.token_ids, skip_special_tokens=True
+                    )
+                    if completion.logprobs is not None:
+                        completion.logprobs = completion.logprobs[:length]
             seq_group_info.record_vllm_result(idx, request_output, self._logger)
             response_ids = list(seq_group_info.results[idx].outputs[0].token_ids)
             if scorer is not None and idx in seq_group_info.idx_completed:
@@ -512,6 +540,8 @@ class VLLMWorker(Worker):
                             output.outputs[0].logprobs,
                             len(ids),
                             scorer.plan.topk,
+                            scorer.vocab_size,
+                            self._student_topk_count,
                         )
                         if scorer.plan.need_rollout_topk
                         else None

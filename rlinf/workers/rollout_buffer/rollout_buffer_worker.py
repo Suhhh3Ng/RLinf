@@ -817,7 +817,9 @@ class RolloutBufferWorker(Worker):
                 os.remove(tmp_path)
             raise
 
-    async def load_checkpoint(self, path: str, start_step: int):
+    async def load_checkpoint(
+        self, path: str, start_step: int, distillation_manifest: dict | None = None
+    ):
         """Load the dataloader state; `start_step` is accepted for the
         synchronous runner's checkpoint interface and unused here (admission
         does not depend on the training step).
@@ -825,15 +827,20 @@ class RolloutBufferWorker(Worker):
         Only the dataloader state depends on `data.pt` existing; without
         it the buffer starts from the beginning of the dataset.
         """
+        from rlinf.workers.teacher.runtime import validate_checkpoint_manifest
+
         local_path = os.path.join(path, "data.pt")
         if not os.path.exists(local_path):
+            validate_checkpoint_manifest(None, distillation_manifest)
             self.log_warning(
                 f"No dataloader state found at {local_path}; the buffer "
                 f"starts from the beginning of the dataset."
             )
             return
         state_dict = torch.load(local_path, weights_only=False)
-        state_dict.pop("distillation_manifest", None)
+        validate_checkpoint_manifest(
+            state_dict.pop("distillation_manifest", None), distillation_manifest
+        )
         rng_state = state_dict.pop("epoch_start_rng_state", None)
         async with self._dataloader_lock:
             sampler = self.buffer.dataloader.sampler

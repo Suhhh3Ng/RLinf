@@ -28,13 +28,25 @@ algorithm:
 
 rollout:
   return_logprobs: false
+  model:
+    model_path: ./DeepSeek-R1-Distill-Qwen-1.5B
+
+actor:
+  model:
+    model_path: ./DeepSeek-R1-Distill-Qwen-1.5B
+  tokenizer:
+    tokenizer_model: ./DeepSeek-R1-Distill-Qwen-1.5B
+
+data:
+  train_data_paths: [./AReaL-boba-Data/AReaL-boba-106k.jsonl]
+  val_data_paths: [./AReaL-boba-Data/AReaL-boba-106k.jsonl]
 
 distillation:
   enabled: true
   teacher_key: data_source
   teacher_models:
     default:
-      model_path: /path/to/teacher
+      model_path: ./DeepSeek-R1-Distill-Qwen-7B
       num_replicas: 1
       inference:
         backend: vllm

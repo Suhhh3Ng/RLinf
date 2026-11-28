@@ -21,9 +21,41 @@ from sglang.srt.layers.sampler import Sampler
 class MCSampler(Sampler):
     """Return independent draws from the same decode row as the emitted token."""
 
-    def __init__(self, mc_k: int):
+    def __init__(self, mc_k: int, effective_vocab_size: int):
         super().__init__()
         self.mc_k = mc_k
+        self.effective_vocab_size = effective_vocab_size
+        self._record_mc = False
+        self._full_logprobs = None
+
+    def forward(
+        self,
+        logits_output,
+        sampling_info,
+        return_logprob,
+        top_logprobs_nums,
+        token_ids_logprobs,
+        positions,
+    ):
+        self._record_mc = return_logprob
+        try:
+            return super().forward(
+                logits_output,
+                sampling_info,
+                return_logprob,
+                top_logprobs_nums,
+                token_ids_logprobs,
+                positions,
+            )
+        finally:
+            self._full_logprobs = None
+            self._record_mc = False
+
+    def _preprocess_logits(self, logits, sampling_info):
+        logits = super()._preprocess_logits(logits, sampling_info)
+        if self._record_mc:
+            self._full_logprobs = logits.float().log_softmax(-1)
+        return logits
 
     def _attach_logprobs_to_output(
         self,
@@ -34,6 +66,14 @@ class MCSampler(Sampler):
         sampling_info,
         batch_next_token_ids,
     ):
+        if (
+            sampling_info.is_all_greedy
+            or sampling_info.need_top_p_sampling
+            or sampling_info.need_top_k_sampling
+            or sampling_info.need_min_p_sampling
+        ):
+            raise ValueError("MC-K requires untruncated categorical sampling")
+        logprobs = self._full_logprobs
         super()._attach_logprobs_to_output(
             logits_output,
             logprobs,
@@ -42,14 +82,8 @@ class MCSampler(Sampler):
             sampling_info,
             batch_next_token_ids,
         )
-        if (
-            sampling_info.is_all_greedy
-            or sampling_info.need_top_p_sampling
-            or sampling_info.need_top_k_sampling
-            or sampling_info.need_min_p_sampling
-        ):
-            raise ValueError("MC-K requires untruncated categorical sampling")
-        ids = torch.multinomial(logprobs.exp(), self.mc_k - 1, replacement=True)
+        weights = logprobs[:, : self.effective_vocab_size].softmax(-1)
+        ids = torch.multinomial(weights, self.mc_k - 1, replacement=True)
         scores = logprobs.gather(-1, ids)
         if logits_output.customized_info is None:
             logits_output.customized_info = {}

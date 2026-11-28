@@ -87,6 +87,7 @@ agentic = [
     "regex",
     "peft==0.11.1",
     "rlinf_latex2sympy2",
+    "math-verify",
     "mcp",
 ]
 embodied = [

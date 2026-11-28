@@ -762,6 +762,31 @@ class TestCheckpoint:
 
         asyncio.run(run())
 
+    def test_resume_checks_legacy_teacher_identity_and_route(self, tmp_path):
+        from rlinf.workers.teacher.backend import TeacherModelInfo
+
+        info = TeacherModelInfo("model", "original-tokenizer", 8, 32, "mapping", 5)
+        legacy = {
+            "loss": {"topk": 2},
+            "route_field": "data_source",
+            "models": {"default": {"identity": info.checkpoint_identity()}},
+        }
+        current = {**legacy, "loss": {"topk": 2, "mc_k": 1}}
+        cfg = _cfg(rollout_batch_size=4)
+        worker = self._make_worker(cfg)
+        asyncio.run(worker.save_checkpoint(tmp_path, legacy))
+        restored = self._make_worker(cfg)
+        asyncio.run(restored.load_checkpoint(tmp_path, 0, current))
+        for mismatch in (
+            {**current, "route_field": "task"},
+            {
+                **current,
+                "models": {"default": {"identity": {"model_fingerprint": "changed"}}},
+            },
+        ):
+            with pytest.raises(ValueError, match="Teacher identities"):
+                asyncio.run(restored.load_checkpoint(tmp_path, 0, mismatch))
+
     def test_save_during_epoch_rollover(self, tmp_path):
         cfg = _cfg(rollout_batch_size=2, shuffle=True)
 

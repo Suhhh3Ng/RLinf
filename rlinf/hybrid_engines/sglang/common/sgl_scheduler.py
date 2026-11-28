@@ -428,6 +428,7 @@ class Scheduler(_Scheduler):
         placement: ModelParallelComponentPlacement = None,
         config: DictConfig = None,
         model_instance_id: int | None = None,
+        effective_vocab_size: int | None = None,
     ):
         # WARNNING(wyq): Is world_size == self.tp_size when we enable EP in MoE?
         self._rlinf_worker = Worker(
@@ -455,7 +456,11 @@ class Scheduler(_Scheduler):
                     raise ValueError(
                         "MC-K requires the SGLang logprob sampler (0.5.12.post1)"
                     )
-                runner.sampler = MCSampler(mc_k)
+                if effective_vocab_size is None:
+                    raise ValueError(
+                        "MC-K requires the Student effective vocabulary size"
+                    )
+                runner.sampler = MCSampler(mc_k, effective_vocab_size)
             self._actor_group_name = self.cfg.actor.group_name
             self.placement_mode = placement.placement_mode
             self.rollout_sync_mode = placement._rollout_sync_mode

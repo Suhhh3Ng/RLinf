@@ -33,6 +33,51 @@ class TeacherModelInfo:
     tokenizer_fingerprint: str
     vocab_size: int
     max_context_length: int
+    vocab_mapping_fingerprint: str
+    effective_vocab_size: int
+
+    def checkpoint_identity(self) -> dict[str, str | int]:
+        """Return the Teacher identity recorded by training checkpoints."""
+        return {
+            "model_fingerprint": self.model_fingerprint,
+            "tokenizer_fingerprint": self.tokenizer_fingerprint,
+            "vocab_size": self.vocab_size,
+            "max_context_length": self.max_context_length,
+        }
+
+
+def tokenizer_vocab_mapping(tokenizer, head_size: int) -> tuple[str, int]:
+    """Validate the effective token IDs and return their mapping hash and size."""
+    vocab = tokenizer.get_vocab() | tokenizer.get_added_vocab()
+    ids = set(vocab.values())
+    size = len(ids)
+    if not size or ids != set(range(size)):
+        raise ValueError(f"Expected contiguous tokenizer IDs in [0, {size})")
+    if head_size < size:
+        raise ValueError(
+            f"Expected output head to cover {size} tokenizer IDs, got {head_size} columns"
+        )
+    fingerprint = hashlib.sha256(
+        json.dumps(vocab, sort_keys=True, ensure_ascii=False).encode()
+    ).hexdigest()
+    return fingerprint, size
+
+
+def validate_student_vocab(tokenizer, head_size, endpoints, topk) -> tuple[str, int]:
+    """Check that every routed Teacher can score the Student's effective IDs."""
+    fingerprint, size = tokenizer_vocab_mapping(tokenizer, head_size)
+    if any(
+        (fingerprint, size)
+        != (
+            endpoint.model_info.vocab_mapping_fingerprint,
+            endpoint.model_info.effective_vocab_size,
+        )
+        for endpoint in endpoints
+    ):
+        raise ValueError("Expected identical Student and Teacher token-to-ID mappings")
+    if topk is not None and topk > size:
+        raise ValueError(f"Expected top-k at most {size} valid token IDs, got {topk}")
+    return fingerprint, size
 
 
 def tokenizer_fingerprint(tokenizer) -> str:
@@ -72,14 +117,8 @@ class TeacherScoringBackend(ABC):
         config = AutoConfig.from_pretrained(path, trust_remote_code=trust)
         text_config = config.get_text_config()
         self.model_vocab_size = text_config.vocab_size
-        ids = set(tokenizer.get_vocab().values())
-        if ids != set(range(len(ids))):
-            raise ValueError("Teacher requires a contiguous real tokenizer vocabulary")
-        vocab = len(ids)
-        if self.model_vocab_size < vocab:
-            raise ValueError(
-                "Teacher model vocabulary does not cover all tokenizer IDs"
-            )
+        mapping, vocab = tokenizer_vocab_mapping(tokenizer, self.model_vocab_size)
+        identity = tokenizer_fingerprint(tokenizer)
         weights = hashlib.sha256()
         strict_hash = bool(
             self.config.inference.get("strict_weight_fingerprint", False)
@@ -113,7 +152,7 @@ class TeacherScoringBackend(ABC):
                     "weights": weights.hexdigest(),
                     "revision": getattr(config, "_commit_hash", None),
                     "config": config.to_dict(),
-                    "tokenizer": tokenizer_fingerprint(tokenizer),
+                    "tokenizer": identity,
                 },
                 sort_keys=True,
                 default=str,
@@ -121,11 +160,13 @@ class TeacherScoringBackend(ABC):
         ).hexdigest()
         self.info = TeacherModelInfo(
             fingerprint,
-            tokenizer_fingerprint(tokenizer),
+            identity,
             self.model_vocab_size,
             self.config.inference.get(
                 "max_model_len", getattr(text_config, "max_position_embeddings", 32768)
             ),
+            mapping,
+            vocab,
         )
         return self.info
 
@@ -133,27 +174,10 @@ class TeacherScoringBackend(ABC):
         """Check identity and context capacity without exposing prompt contents."""
         if self.info is None:
             raise RuntimeError("Teacher must be initialized before scoring")
-        request.validate(self.info.vocab_size)
-        width = request.width(self.info.vocab_size)
-        estimated_bytes = (
-            len(request.input_ids) * width * (4 if request.topk == -1 else 12)
-        )
-        # Account for engine rows and normalized dictionaries, not just tensors.
-        retained_scores = len(request.input_ids) * (width + 1)
-        transient_scores = (
-            (self.model_vocab_size or self.info.vocab_size) + 1
-            if request.selected_token_ids is not None
-            else 0
-        )
-        estimated_bytes += 256 * (retained_scores + transient_scores)
-        budget = self.config.inference.get("max_payload_bytes", 256 * 1024 * 1024)
-        if estimated_bytes > budget:
-            raise ValueError(
-                f"Teacher request {request.request_id}: estimated scoring payload {estimated_bytes} exceeds budget {budget}"
-            )
+        request.validate(self.info.effective_vocab_size)
         if (
             request.teacher_key != self.teacher_key
-            or request.tokenizer_fingerprint != self.info.tokenizer_fingerprint
+            or request.tokenizer_fingerprint != self.info.vocab_mapping_fingerprint
         ):
             raise ValueError(
                 f"Teacher request {request.request_id}: model key or tokenizer mismatch"
@@ -162,29 +186,72 @@ class TeacherScoringBackend(ABC):
             raise ValueError(
                 f"Teacher request {request.request_id}: expected context <= {self.info.max_context_length - 1}, got {len(request.input_ids)}"
             )
+        self.check_payload_budget(request, 0, engine_rows=False)
+
+    def reads_full_head(self, request: TeacherScoreRequest) -> bool:
+        """Return whether this request needs all effective IDs and the padding mass."""
+        return request.topk in (-1, self.info.effective_vocab_size)
+
+    def check_payload_budget(
+        self,
+        request: TeacherScoreRequest,
+        width: int,
+        *,
+        engine_rows: bool = True,
+        selected_prefill: bool = False,
+    ) -> None:
+        """Check response and engine storage for the next scoring call."""
+        length = len(request.input_ids)
+        target_width = request.width(self.info.effective_vocab_size)
+        response_width = target_width * (4 if request.topk == -1 else 12)
+        if self.reads_full_head(request):
+            response_width += 4
+        estimated = length * response_width
+        if engine_rows:
+            # Selected next-token scoring retains only its chosen IDs across calls.
+            scores = (
+                length * (target_width + 1) + width + 1
+                if selected_prefill
+                else length * (width + 1)
+            )
+            estimated += 256 * scores
+        budget = self.config.inference.get("max_payload_bytes", 256 * 1024 * 1024)
+        if estimated > budget:
+            raise ValueError(
+                f"Teacher request {request.request_id}: width {width} needs an "
+                f"estimated scoring payload of {estimated} bytes, budget is {budget}"
+            )
+
+    def expanded_topk_width(self, width: int) -> int:
+        """Return enough head columns to cover all padding and the requested IDs."""
+        return min(
+            self.info.vocab_size,
+            width + self.info.vocab_size - self.info.effective_vocab_size,
+        )
+
+    def needs_topk_expansion(self, request, rows) -> bool:
+        """Check whether padding displaced valid candidates in any trainable row."""
+        vocab = self.info.effective_vocab_size
+        return any(
+            active and sum(0 <= i < vocab for i in (row or ())) < request.topk
+            for active, row in zip(request.response_mask[1:], rows[1:], strict=True)
+        )
 
     async def score_response_tokens(
         self, request: TeacherScoreRequest
     ) -> TeacherTargets:
         """Score original prefixes, retaining only the requested distribution support."""
-        self.validate_request(request)
         rows = [None] * len(request.input_ids)
-        vocabulary = tuple(range(self.info.vocab_size))
+        self.check_payload_budget(request, self.info.vocab_size, selected_prefill=True)
         for position in range(1, len(request.input_ids)):
             if not request.response_mask[position]:
                 continue
-            selected = (
-                request.selected_token_ids[position]
-                if request.selected_token_ids is not None
-                else vocabulary
-            )
+            selected = request.selected_token_ids[position]
             row = await self.score_next(
                 request.input_ids[:position],
                 selected,
                 f"{request.request_id}-{position}",
             )
-            if request.selected_token_ids is None and request.topk != -1:
-                selected = sorted(row, key=lambda i: (-row[i], i))[: request.topk]
             rows[position] = {i: row[i] for i in selected}
         return self.normalize(request, rows)
 
@@ -205,9 +272,15 @@ class TeacherScoringBackend(ABC):
                 f"Teacher request {request.request_id}: expected {size} score rows, got {len(rows)}"
             )
         full = request.topk == -1
-        width = request.width(self.info.vocab_size)
+        vocab = self.info.effective_vocab_size
+        width = request.width(vocab)
         scores = torch.zeros((size, width), dtype=torch.float32)
         ids = None if full else torch.zeros((size, width), dtype=torch.long)
+        padding = (
+            scores.new_full((size,), -torch.inf)
+            if self.reads_full_head(request)
+            else None
+        )
         mask = torch.tensor(request.response_mask, dtype=torch.bool)
         mask[0] = False
         for position in mask.nonzero().flatten().tolist():
@@ -217,15 +290,16 @@ class TeacherScoringBackend(ABC):
                     f"Teacher request {request.request_id}: missing scores at position {position}"
                 )
             if full:
-                selected = list(range(self.info.vocab_size))
+                selected = range(vocab)
             elif request.selected_token_ids is not None:
                 selected = request.selected_token_ids[position]
             elif request.topk is None:
                 selected = [request.input_ids[position]]
             else:
                 selected = sorted(
-                    (i for i in row if 0 <= i < self.info.vocab_size),
-                    key=lambda i: (-row[i], i),
+                    (i for i in row if 0 <= i < vocab),
+                    key=row.__getitem__,
+                    reverse=True,
                 )[:width]
             if len(selected) != width or any(i not in row for i in selected):
                 raise ValueError(
@@ -235,7 +309,17 @@ class TeacherScoringBackend(ABC):
                 [row[i] for i in selected], dtype=torch.float32
             )
             if ids is not None:
-                ids[position] = torch.tensor(selected, dtype=torch.long)
+                ids[position] = torch.as_tensor(selected, dtype=torch.long)
+            if padding is not None:
+                tail = range(vocab, self.info.vocab_size)
+                if any(i not in row for i in tail):
+                    raise ValueError(
+                        f"Teacher request {request.request_id}: missing full-head scores at position {position}"
+                    )
+                if tail:
+                    padding[position] = torch.tensor(
+                        [row[i] for i in tail], dtype=torch.float32
+                    ).logsumexp(0)
         result = TeacherTargets(
             request.request_id,
             request.teacher_key,
@@ -245,8 +329,9 @@ class TeacherScoringBackend(ABC):
             ids,
             scores,
             mask,
+            teacher_padding_logprob=padding,
         )
-        result.validate(request, self.info.vocab_size)
+        result.validate(request, vocab, self.info.vocab_size)
         return result
 
     @abstractmethod

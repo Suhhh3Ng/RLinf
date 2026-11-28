@@ -251,6 +251,7 @@ jobs:
               # test_math_eval.py imports eval_math.py and validates its math eval configs.
               - 'examples/reasoning/eval_math.py'
               - 'examples/reasoning/config/math/eval_*.yaml'
+              - 'examples/agent/envscaler/export_hf.py'
               - 'tests/unit_tests/**'
               - 'tests/conftest.py'
               - '.github/workflows/unit-tests.yml'

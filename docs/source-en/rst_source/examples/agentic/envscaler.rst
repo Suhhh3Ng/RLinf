@@ -22,7 +22,7 @@ Overview
    .. grid-item-card:: Environment
       :text-align: center
 
-      EnvScaler (191 environments · 2,550 scenarios)
+      191 EnvScaler environments, including 51 with 2,550 RL scenarios
 
    .. grid-item-card:: Hardware
       :text-align: center
@@ -53,7 +53,7 @@ Tasks and Modes
      - Distills Qwen3-8B jointly on EnvScaler tool use (``teacher_tooluse``) and DAPO math reasoning (``teacher_math``); supports ``train_qwen3_8b_mopd_k1_pg`` and ``train_qwen3_8b_mopd_student_top64_bp`` variants.
    * - Evaluation
      - ``examples/agent/envscaler/config/eval_qwen3_8b.yaml``
-     - Evaluates a stratified sample across all EnvScaler environments and reports ``pass@1`` and ``pass@4`` in ``summary.json``.
+     - The repository has 191 environments. The default ``rl_scenario_metadata.json`` covers 2,550 scenarios across 51 RL environments. Evaluation draws ``tasks_per_environment`` tasks from each of those 51 environments.
 
 Setup and Run
 -------------
@@ -93,9 +93,10 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          python examples/agent/envscaler/train.py \
-           rollout.model.model_path=./Qwen3-1.7B
+           rollout.model.model_path=./Qwen3-1.7B \
+           runner.experiment_name=envscaler-grpo
 
-      .. dropdown:: Conversational mode and evaluation (optional)
+      .. dropdown:: Conversational mode (optional)
 
          For conversational rollouts, export the simulated user endpoint on every node before starting Ray, then pass ``agentloop.mode=conversational``:
 
@@ -108,13 +109,32 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
               agentloop.mode=conversational \
               agentloop.user_model=YOUR_SERVED_MODEL
 
-         To evaluate a trained Hugging Face checkpoint across EnvScaler environments:
+      .. dropdown:: Evaluate before and after training
+
+         Evaluate the base model.
 
          .. code-block:: bash
 
-            python examples/agent/envscaler/eval.py \
-              --config-name eval_qwen3_8b \
-              rollout.model.model_path=./Qwen3-1.7B
+            python examples/agent/envscaler/eval.py --config-name eval_qwen3_8b \
+              rollout.model.model_path=./Qwen3-1.7B \
+              runner.experiment_name=envscaler-grpo-base
+
+         Set ``GRPO_STEP`` to the training step of the checkpoint to export.
+
+         .. code-block:: bash
+
+            GRPO_STEP=200
+            GRPO_WEIGHTS="./logs/envscaler-grpo/checkpoints/global_step_${GRPO_STEP}/actor/model_state_dict/full_weights.pt"
+            python examples/agent/envscaler/export_hf.py --base-model ./Qwen3-1.7B \
+              --weights "$GRPO_WEIGHTS" --output-dir ./Qwen3-1.7B-envscaler
+
+         Evaluate the exported model with the same sampling settings and seed. Compare the two ``summary.json`` files.
+
+         .. code-block:: bash
+
+            python examples/agent/envscaler/eval.py --config-name eval_qwen3_8b \
+              rollout.model.model_path=./Qwen3-1.7B-envscaler \
+              runner.experiment_name=envscaler-grpo-trained
 
    .. tab-item:: Multi-Teacher OPD (Qwen3-8B)
 
@@ -134,11 +154,28 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
 
       **2. Download**
 
-      Prepare the Student checkpoint (``Qwen3-8B``), the DAPO math JSONL dataset, and two frozen Qwen3-tokenizer-compatible Teachers (one for tool use and one for math):
+      Download the Student and both Teachers. The config uses these model directories directly.
 
       .. code-block:: bash
 
          hf download Qwen/Qwen3-8B --local-dir ./Qwen3-8B
+         hf download dongguanting/Agent-Reflex-8B --local-dir ./Agent-Reflex-8B
+         hf download xx18/Composition-RL-8B --local-dir ./Composition-RL-8B
+
+      Download and convert the DAPO math dataset to ``DAPO-17K.jsonl`` for ``data.math_data_path``.
+
+      .. code-block:: bash
+
+         hf download BytedTsinghua-SIA/DAPO-Math-17k data/dapo-math-17k.parquet \
+           --repo-type dataset --local-dir ./DAPO-Math-17k
+         python - <<'PY' > DAPO-17K.jsonl
+         import json
+         import pyarrow.parquet as pq
+
+         for batch in pq.ParquetFile("DAPO-Math-17k/data/dapo-math-17k.parquet").iter_batches():
+             for row in batch.to_pylist():
+                 print(json.dumps(row, ensure_ascii=False))
+         PY
 
       **3. Launch**
 
@@ -147,19 +184,42 @@ In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF
       .. code-block:: bash
 
          python examples/agent/envscaler/train_mopd.py \
-           --config-name train_qwen3_8b_mopd \
-           rollout.model.model_path=./Qwen3-8B \
-           data.math_data_path=./DAPO-17K.jsonl \
-           distillation.teacher_models.tooluse.model_path=./Agent-Reflex-8B \
-           distillation.teacher_models.math.model_path=./Composition-RL-8B
+           --config-name train_qwen3_8b_mopd
 
       .. dropdown:: Alternative MOPD loss presets (optional)
 
          Switch ``--config-name`` to ``train_qwen3_8b_mopd_k1_pg`` for sampled-token policy-gradient OPD, or ``train_qwen3_8b_mopd_student_top64_bp`` for Student top-64 distribution distillation.
 
+      .. dropdown:: Evaluate before and after training
+
+         Evaluate the base model.
+
+         .. code-block:: bash
+
+            python examples/agent/envscaler/eval.py --config-name eval_qwen3_8b \
+              rollout.model.model_path=./Qwen3-8B \
+              runner.experiment_name=envscaler-mopd-base
+
+         Set ``MOPD_STEP`` to the training step of the checkpoint to export.
+
+         .. code-block:: bash
+
+            MOPD_STEP=125
+            MOPD_WEIGHTS="./logs/MOPD/qwen3-8b-envscaler-dapo-mopd/checkpoints/global_step_${MOPD_STEP}/actor/model_state_dict/full_weights.pt"
+            python examples/agent/envscaler/export_hf.py --base-model ./Qwen3-8B \
+              --weights "$MOPD_WEIGHTS" --output-dir ./Qwen3-8B-envscaler
+
+         Evaluate the exported model with the same sampling settings and seed. Compare the two ``summary.json`` files.
+
+         .. code-block:: bash
+
+            python examples/agent/envscaler/eval.py --config-name eval_qwen3_8b \
+              rollout.model.model_path=./Qwen3-8B-envscaler \
+              runner.experiment_name=envscaler-mopd-trained
+
 Visualization and Results
 -------------------------
 
-Inspect reward, turn count, and per-teacher distillation curves in TensorBoard (``tensorboard --logdir ./logs``). For GRPO, watch rollout checklist rewards and response lengths; for MOPD, watch ``actor/training/distillation/loss`` alongside per-source metrics under ``distillation/tooluse/*`` and ``distillation/math/*``.
+Inspect reward, turn count, and per-teacher distillation curves in TensorBoard (``tensorboard --logdir ./logs``). For GRPO, watch rollout checklist rewards and response lengths; for MOPD, watch ``train/distillation/loss`` alongside per-source metrics under ``train/distillation/tooluse/*`` and ``train/distillation/math/*``.
 
-Run ``examples/agent/envscaler/eval.py`` before and after training under the same seed and sampling settings to compare ``pass@1`` and ``pass@4``. See :doc:`Training metrics </rst_source/reference/metrics>` for shared rollout and training metrics.
+Compare ``pass@1`` and ``pass@4`` in the two evaluation summaries. See :doc:`Training metrics </rst_source/reference/metrics>` for shared rollout and training metrics.

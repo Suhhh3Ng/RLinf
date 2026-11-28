@@ -2049,6 +2049,51 @@ def _source_weights_process(rank, redistribute, init_file):
         )
         for row, value in zip(batch["advantages"], expected, strict=True):
             torch.testing.assert_close(row, torch.full_like(row, value))
+
+        from rlinf.algorithms.losses import compute_ppo_actor_loss_tokens
+
+        param = torch.tensor(0.1, requires_grad=True)
+        inputs = torch.arange(1.0, 5.0)
+        owners = torch.tensor([0, 1, 1, 1])
+        counts = torch.tensor([1.0, 3.0])
+        rows = torch.tensor([rank, rank + 2])
+
+        def combined_grad(batch, indices, joint):
+            weight = torch.cat(batch["distillation_loss_scales"])
+            scores = inputs[indices] * param
+            loss = (scores.square() * weight).sum()
+            if joint:
+                ppo, _ = compute_ppo_actor_loss_tokens(
+                    scores,
+                    scores.detach(),
+                    torch.cat(batch["advantages"]),
+                    torch.ones_like(scores, dtype=torch.bool),
+                    clip_ratio_low=0.2,
+                    clip_ratio_high=0.2,
+                )
+                loss = loss + ppo.sum()
+            return torch.autograd.grad(loss / 4, param)[0]
+
+        for joint in (False, True):
+            original = counts[owners] / 2
+            reference = {"distillation_loss_scales": [original]}
+            reshuffled = {
+                "extra:source_dp": owners[rows],
+                "distillation_loss_scales": [torch.ones(1) for _ in rows],
+            }
+            if joint:
+                reference["advantages"] = [original]
+                reshuffled["advantages"] = [torch.ones(1) for _ in rows]
+            restore_source_dp_normalization(
+                reshuffled, {"folding_scale": ["group_level"]}, dist.group.WORLD, "cpu"
+            )
+            for key in reference:
+                torch.testing.assert_close(torch.cat(reshuffled[key]), original[rows])
+            actual = combined_grad(reshuffled, rows, joint)
+            dist.all_reduce(actual)
+            torch.testing.assert_close(
+                actual, combined_grad(reference, torch.arange(4), joint)
+            )
     finally:
         dist.destroy_process_group()
 
@@ -2136,7 +2181,10 @@ def test_source_dp_normalization_preserves_unredistributed_weights(
 
 def _empty_rollout_metrics_process(rank, empty_rank, init_file):
     from rlinf.scheduler import Worker
-    from rlinf.utils.distributed import compute_rollout_metrics_dynamic
+    from rlinf.utils.distributed import (
+        compute_distillation_rollout_metrics,
+        compute_rollout_metrics_dynamic,
+    )
 
     dist.init_process_group(
         "gloo",
@@ -2168,6 +2216,18 @@ def _empty_rollout_metrics_process(rank, empty_rank, init_file):
         assert metrics["max_total_length"] == 3
         assert prompts.tolist() == [1]
         assert responses.tolist() == [2]
+        for trajectory_index in (0, 1):
+            batch["idx_to_traj"] = [] if empty else [trajectory_index]
+            opd, _, _ = compute_distillation_rollout_metrics(batch, dist.group.WORLD)
+            assert opd["reward_scores_traj"] == opd["reward_scores"] == 1.0
+        del batch["idx_to_traj"]
+        opd, _, _ = compute_distillation_rollout_metrics(batch, dist.group.WORLD)
+        assert opd["reward_scores"] == 1.0
+        batch["idx_to_traj"] = [1, 1] if empty else [0]
+        batch["rewards"] = torch.tensor([0.0, 4.0] if empty else [1.0])
+        opd, _, _ = compute_distillation_rollout_metrics(batch, dist.group.WORLD)
+        assert opd["reward_scores_traj"] == 1.5
+        assert opd["reward_scores"] == pytest.approx(5 / 3)
     finally:
         dist.destroy_process_group()
 
@@ -2180,6 +2240,48 @@ def test_dynamic_rollout_metrics_allow_empty_dp_rank(tmp_path, empty_rank):
         nprocs=2,
         join=True,
     )
+
+
+@pytest.mark.parametrize("trajectory_count", [False, True])
+def test_distillation_rewards_use_accelerator_collective_device(
+    monkeypatch, trajectory_count
+):
+    from rlinf.scheduler import Worker
+    from rlinf.utils.distributed import compute_distillation_rollout_metrics
+
+    events = []
+    to = torch.Tensor.to
+
+    def transfer(tensor, *args, **kwargs):
+        if args == (torch.device("cpu"),):
+            events.append("transfer")
+        return to(tensor, *args, **kwargs)
+
+    def reduce(stats, *, group):
+        assert stats.tolist() in ([1.0, 1.0], [1.0] * 4)
+        events.append("reduce")
+
+    monkeypatch.setattr(Worker, "torch_platform", torch.cpu)
+    monkeypatch.setattr(torch.cpu, "current_device", lambda: torch.device("cpu"))
+    monkeypatch.setattr(torch.Tensor, "to", transfer)
+    monkeypatch.setattr(dist, "get_backend", lambda group: "nccl")
+    monkeypatch.setattr(dist, "get_world_size", lambda group: 1)
+    monkeypatch.setattr(
+        dist,
+        "all_gather_object",
+        lambda output, value, group: output.__setitem__(0, value),
+    )
+    monkeypatch.setattr(dist, "all_reduce", reduce)
+    batch = {
+        "prompt_lengths": torch.tensor([2]),
+        "response_lengths": torch.tensor([3]),
+        "rewards": torch.tensor([1.0]),
+    }
+    if trajectory_count:
+        batch["idx_to_traj"] = [3]
+    metrics, _, _ = compute_distillation_rollout_metrics(batch)
+    assert metrics["reward_scores"] == 1.0
+    assert events == ["transfer", "reduce"]
 
 
 class TestInferenceHTTPClient(unittest.IsolatedAsyncioTestCase):

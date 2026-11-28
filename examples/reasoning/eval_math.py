@@ -19,8 +19,11 @@ import csv
 import fcntl
 import json
 import math
+import os
 import random
 import re
+import tempfile
+from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
 
@@ -110,8 +113,7 @@ def _score(final: str, reference: str, benchmark: str) -> bool:
     if not boxed:
         return False
     if benchmark == "MATH-500":
-        from math_verify import LatexExtractionConfig, parse, verify
-
+        LatexExtractionConfig, parse, verify = _math_verify()
         latex = [LatexExtractionConfig()]
         gold = parse(r"\boxed{" + reference + "}", extraction_config=latex)
         prediction = parse(boxed + content, extraction_config=latex)
@@ -119,6 +121,22 @@ def _score(final: str, reference: str, benchmark: str) -> bool:
 
     match = re.match(r"\s*\{\s*([0-9]{1,3})\s*\}", content)
     return bool(match and int(match[1]) == int(reference))
+
+
+def _math_verify():
+    try:
+        from math_verify import LatexExtractionConfig, parse, verify
+    except ModuleNotFoundError as error:
+        raise ImportError(
+            "MATH-500 requires math-verify. Install the agentic environment "
+            "or run uv pip install math-verify."
+        ) from error
+    return LatexExtractionConfig, parse, verify
+
+
+def _require_benchmark_dependencies(benchmark: str) -> None:
+    if benchmark == "MATH-500":
+        _math_verify()
 
 
 def _grade(final: str, reference: str, benchmark: str) -> tuple[bool, bool]:
@@ -199,23 +217,75 @@ def _pass_rates(
     return pass_one, pass_four / len(correct_counts)
 
 
-async def _evaluate(engine, tokenizer, cfg, rows, sampling, output, dp_size):
-    benchmark = cfg.data.dataset_name
+def _evaluation_questions(rows, tokenizer, cfg):
     questions = _prepare_prompts(rows, tokenizer, cfg.data)
     batch_size = cfg.data.val_rollout_batch_size or len(questions)
     if cfg.runner.max_steps != -1:
         questions = questions[: cfg.runner.max_steps * batch_size]
+    return questions, batch_size
+
+
+@dataclass
+class _EvaluationStats:
+    hits: list[int] = field(default_factory=list)
+    first_sample_hits: int = 0
+    prompt_tokens: int = 0
+    response_tokens: int = 0
+    formatted: int = 0
+    length_limited: int = 0
+
+    def add(self, prompt_tokens, samples):
+        self.hits.append(sum(sample["correct"] for sample in samples))
+        self.first_sample_hits += samples[0]["correct"]
+        self.prompt_tokens += prompt_tokens * len(samples)
+        self.response_tokens += sum(sample["response_tokens"] for sample in samples)
+        self.formatted += sum(sample["final_answer_format"] for sample in samples)
+        self.length_limited += sum(
+            sample["finish_reason"] == "length" for sample in samples
+        )
+
+    def metrics(self, benchmark, group_size):
+        pass1, pass4 = _pass_rates(self.hits, group_size)
+        trajectories = len(self.hits) * group_size
+        return {
+            "benchmark": benchmark,
+            "questions": len(self.hits),
+            "group_size": group_size,
+            "pass@1": pass1,
+            "pass@4": pass4,
+            "first_sample_accuracy": self.first_sample_hits / len(self.hits),
+            "total_num_trajectories": trajectories,
+            "avg_prompt_length": self.prompt_tokens / trajectories,
+            "avg_response_length": self.response_tokens / trajectories,
+            "avg_total_length": (self.prompt_tokens + self.response_tokens)
+            / trajectories,
+            "total_response_tokens": self.response_tokens,
+            "final_answer_format": self.formatted / trajectories,
+            "length_limit_rate": self.length_limited / trajectories,
+        }
+
+
+async def _evaluate(engine, tokenizer, cfg, rows, sampling, output, dp_size):
+    benchmark = cfg.data.dataset_name
+    _require_benchmark_dependencies(benchmark)
+    questions, batch_size = _evaluation_questions(rows, tokenizer, cfg)
     thinking = cfg.data.apply_chat_template and cfg.data.apply_chat_template_kwargs.get(
         "enable_thinking", False
     )
     group_size = cfg.algorithm.group_size
-    hits = []
-    first_sample_hits = 0
-    prompt_tokens = 0
-    response_tokens = 0
-    formatted = 0
-    length_limited = 0
-    with output.open("x", encoding="utf-8") as stream:
+    stats = _EvaluationStats()
+    if output.exists():
+        raise FileExistsError(f"Evaluation already exists at {output}")
+    stream = tempfile.NamedTemporaryFile(
+        mode="w",
+        encoding="utf-8",
+        dir=output.parent,
+        prefix=f".{output.name}.",
+        suffix=".tmp",
+        delete=False,
+    )
+    pending = Path(stream.name)
+    try:
         for start in range(0, len(questions), batch_size):
             batch = questions[start : start + batch_size]
             requests = [ids for _, ids in batch for _ in range(group_size)]
@@ -258,9 +328,6 @@ async def _evaluate(engine, tokenizer, cfg, rows, sampling, output, dp_size):
                     correct, valid_format = _grade(
                         final, str(row[cfg.data.answer_key]), benchmark
                     )
-                    response_tokens += response_length
-                    formatted += valid_format
-                    length_limited += reason["type"] == "length"
                     samples.append(
                         {
                             "response": response,
@@ -270,9 +337,7 @@ async def _evaluate(engine, tokenizer, cfg, rows, sampling, output, dp_size):
                             "finish_reason": reason["type"],
                         }
                     )
-                hits.append(sum(sample["correct"] for sample in samples))
-                first_sample_hits += samples[0]["correct"]
-                prompt_tokens += len(prompt_ids) * len(samples)
+                stats.add(len(prompt_ids), samples)
                 stream.write(
                     json.dumps(
                         {
@@ -287,45 +352,116 @@ async def _evaluate(engine, tokenizer, cfg, rows, sampling, output, dp_size):
                     + "\n"
                 )
             stream.flush()
-    pass1, pass4 = _pass_rates(hits, group_size)
-    trajectories = len(hits) * group_size
-    return {
-        "benchmark": benchmark,
-        "questions": len(questions),
-        "group_size": group_size,
-        "pass@1": pass1,
-        "pass@4": pass4,
-        "first_sample_accuracy": first_sample_hits / len(hits),
-        "total_num_trajectories": trajectories,
-        "avg_prompt_length": prompt_tokens / trajectories,
-        "avg_response_length": response_tokens / trajectories,
-        "avg_total_length": (prompt_tokens + response_tokens) / trajectories,
-        "total_response_tokens": response_tokens,
-        "final_answer_format": formatted / trajectories,
-        "length_limit_rate": length_limited / trajectories,
-    }
+        metrics = stats.metrics(benchmark, group_size)
+        stream.close()
+        os.link(pending, output)
+        return metrics
+    finally:
+        try:
+            stream.close()
+        finally:
+            pending.unlink(missing_ok=True)
 
 
-def _write_summary(run_dir: Path, metrics: dict) -> None:
-    """Publish one model/benchmark result and retain the existing CSV schema."""
-    columns = ("model", "benchmark", "questions", "group_size", "pass@1", "pass@4")
-    with (run_dir / "summary.csv").open("a", newline="", encoding="utf-8") as stream:
-        fcntl.flock(stream, fcntl.LOCK_EX)
-        summary = run_dir / "summary.json"
-        records = (
-            json.loads(summary.read_text(encoding="utf-8")) if summary.exists() else []
-        )
-        records.append(metrics)
-        pending = summary.with_suffix(".json.tmp")
-        pending.write_text(
-            json.dumps(records, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
-        )
-        pending.replace(summary)
-        writer = csv.DictWriter(stream, fieldnames=columns, extrasaction="ignore")
-        stream.seek(0, 2)
-        if stream.tell() == 0:
-            writer.writeheader()
-        writer.writerow(metrics)
+_SUMMARY_COLUMNS = ("model", "benchmark", "questions", "group_size", "pass@1", "pass@4")
+
+
+def _summary_key(record):
+    return record["model"], record["benchmark"]
+
+
+def _read_summaries(run_dir):
+    summary_json = run_dir / "summary.json"
+    summary_csv = run_dir / "summary.csv"
+    json_rows = (
+        json.loads(summary_json.read_text(encoding="utf-8"))
+        if summary_json.exists()
+        else []
+    )
+    csv_rows = []
+    if summary_csv.exists():
+        with summary_csv.open(newline="", encoding="utf-8") as stream:
+            csv_rows = list(csv.DictReader(stream))
+    return ({_summary_key(row): row for row in rows} for rows in (json_rows, csv_rows))
+
+
+def _write_summary(run_dir: Path, metrics: dict, *, recovering: bool = False) -> None:
+    """Update both summaries by model and benchmark under a stable file lock."""
+    with (run_dir / ".summary.lock").open("a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        json_rows, csv_rows = _read_summaries(run_dir)
+        key = _summary_key(metrics)
+        if recovering and key in json_rows and key in csv_rows:
+            raise FileExistsError(f"Evaluation for {key[0]} {key[1]} already exists")
+        json_rows[key] = metrics
+        # JSON retains all metrics and can fill missing CSV entries after an interrupted write.
+        csv_rows.update(json_rows)
+        for suffix, rows in (("json", json_rows), ("csv", csv_rows)):
+            output = run_dir / f"summary.{suffix}"
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                newline="",
+                encoding="utf-8",
+                dir=run_dir,
+                prefix=f".{output.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as stream:
+                pending = Path(stream.name)
+                try:
+                    if suffix == "json":
+                        json.dump(
+                            list(rows.values()), stream, ensure_ascii=False, indent=2
+                        )
+                        stream.write("\n")
+                    else:
+                        writer = csv.DictWriter(
+                            stream, fieldnames=_SUMMARY_COLUMNS, extrasaction="ignore"
+                        )
+                        writer.writeheader()
+                        writer.writerows(rows.values())
+                    stream.close()
+                    pending.replace(output)
+                finally:
+                    pending.unlink(missing_ok=True)
+
+
+def _recover_metrics(output, cfg, questions):
+    stats = _EvaluationStats()
+    group_size = cfg.algorithm.group_size
+    count = 0
+    try:
+        with output.open(encoding="utf-8") as stream:
+            for index, (line, (question, ids)) in enumerate(
+                zip(stream, questions, strict=True)
+            ):
+                row = json.loads(line)
+                samples = row["samples"]
+                if (
+                    row["index"] != index
+                    or row["problem"] != question[cfg.data.prompt_key]
+                    or str(row["gold"]) != str(question[cfg.data.answer_key])
+                    or row["prompt_tokens"] != len(ids)
+                    or len(samples) != group_size
+                    or any(
+                        type(s["correct"]) is not bool
+                        or type(s["final_answer_format"]) is not bool
+                        or type(s["response_tokens"]) is not int
+                        or s["response_tokens"] < 0
+                        or not isinstance(s["finish_reason"], str)
+                        or s["finish_reason"] == "abort"
+                        for s in samples
+                    )
+                ):
+                    raise ValueError(f"question {index} does not match this evaluation")
+                stats.add(len(ids), samples)
+                count += 1
+    except (KeyError, TypeError, ValueError) as error:
+        raise ValueError(
+            f"Cannot recover evaluation from {output}: expected {len(questions)} "
+            f"complete questions with {group_size} samples, validated {count}: {error}"
+        ) from error
+    return stats.metrics(cfg.data.dataset_name, group_size)
 
 
 @hydra.main(
@@ -335,24 +471,11 @@ def _write_summary(run_dir: Path, metrics: dict) -> None:
 )
 def main(cfg: DictConfig) -> None:
     """Report pass@1 and pass@4 for the configured HF model and validation set."""
-    from sglang import Engine
-
-    from rlinf.models.tokenization.hf import hf_tokenizer
-    from rlinf.utils.metric_logger import MetricLogger
-    from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
-
     rollout = cfg.rollout
     if cfg.runner.task_type != "reasoning_eval" or rollout.rollout_backend != "sglang":
         raise ValueError(
             f"Expected reasoning_eval with sglang, got {cfg.runner.task_type} with {rollout.rollout_backend}"
         )
-    platform = Worker.torch_platform
-    first_gpu, dp_size = _rollout_layout(
-        cfg, platform.device_count() if platform else 0
-    )
-    get_logger().info(
-        f"Local SGLang rollout starts at visible GPU {first_gpu}: DP={dp_size}, TP={rollout.tensor_parallel_size}, PP={rollout.pipeline_parallel_size}"
-    )
     if cfg.algorithm.group_size < 1 or (
         cfg.algorithm.group_size > 1 and not cfg.algorithm.sampling_params.do_sample
     ):
@@ -372,7 +495,45 @@ def main(cfg: DictConfig) -> None:
         )
     if cfg.data.dataset_name not in {"AIME2025", "AIME2026", "MATH-500", "DAPO-17K"}:
         raise ValueError(f"Unknown math benchmark: {cfg.data.dataset_name}")
+    _require_benchmark_dependencies(cfg.data.dataset_name)
+
+    run_dir = Path(cfg.runner.output_dir)
+    model_name = cfg.runner.experiment_name or Path(rollout.model.model_path).name
+    output = run_dir / model_name / f"{cfg.data.dataset_name}.jsonl"
+    if output.exists():
+        json_rows, csv_rows = _read_summaries(run_dir)
+        key = (model_name, cfg.data.dataset_name)
+        if key in json_rows and key in csv_rows:
+            raise FileExistsError(
+                f"Evaluation for {model_name} {key[1]} already exists"
+            )
+
+    from rlinf.models.tokenization.hf import hf_tokenizer
+
     rows = _load_questions(cfg.data)
+    tokenizer = hf_tokenizer(
+        rollout.model.model_path,
+        trust_remote_code=rollout.model.get("trust_remote_code", True),
+    )
+    if output.exists():
+        questions, _ = _evaluation_questions(rows, tokenizer, cfg)
+        metrics = {"model": model_name, **_recover_metrics(output, cfg, questions)}
+        _write_summary(run_dir, metrics, recovering=True)
+        get_logger().info(f"Recovered evaluation summaries from {output}")
+        return
+
+    from sglang import Engine
+
+    from rlinf.utils.metric_logger import MetricLogger
+    from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
+
+    platform = Worker.torch_platform
+    first_gpu, dp_size = _rollout_layout(
+        cfg, platform.device_count() if platform else 0
+    )
+    get_logger().info(
+        f"Local SGLang rollout starts at visible GPU {first_gpu}: DP={dp_size}, TP={rollout.tensor_parallel_size}, PP={rollout.pipeline_parallel_size}"
+    )
     sampling = SGLangWorker.get_sampling_param_from_config(
         cfg.algorithm.sampling_params
     )
@@ -389,14 +550,7 @@ def main(cfg: DictConfig) -> None:
             "Expected prompt plus generation budgets to fit runner.seq_length and rollout.max_model_len"
         )
 
-    tokenizer = hf_tokenizer(
-        rollout.model.model_path,
-        trust_remote_code=rollout.model.get("trust_remote_code", True),
-    )
-    run_dir = Path(cfg.runner.output_dir)
-    model_name = cfg.runner.experiment_name or Path(rollout.model.model_path).name
-    output = run_dir / model_name
-    output.mkdir(parents=True, exist_ok=True)
+    output.parent.mkdir(parents=True, exist_ok=True)
     with Engine(
         model_path=rollout.model.model_path,
         skip_tokenizer_init=not sampling["stop"],
@@ -427,7 +581,7 @@ def main(cfg: DictConfig) -> None:
                 cfg,
                 rows,
                 sampling,
-                output / f"{cfg.data.dataset_name}.jsonl",
+                output,
                 dp_size,
             )
         )

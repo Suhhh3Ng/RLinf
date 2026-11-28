@@ -41,6 +41,8 @@ def has_empty_distillation_rank(batch: dict, device: str) -> bool:
     ids = batch["input_ids"]
     is_empty = len(ids) == 0 if isinstance(ids, list) else ids.numel() == 0
     empty = torch.tensor(is_empty, device=device)
+    if not is_empty:
+        empty |= ~batch["response_lengths"].to(device).any()
     torch.distributed.all_reduce(empty, op=torch.distributed.ReduceOp.MAX)
     return bool(empty.item())
 
@@ -198,6 +200,7 @@ def _statistics(
         elif distribution:
             ids = batch.get("teacher_token_ids")
             teacher = batch["teacher_logprobs"]
+            padding = batch.get("teacher_padding_logprob")
             output = compute_distribution_loss(
                 z,
                 None
@@ -206,6 +209,10 @@ def _statistics(
                 teacher[row.to(teacher.device), col.to(teacher.device)].to(device),
                 config,
                 valid_mask=teacher_mask[row, col],
+                effective_vocab_size=actor._distillation_vocab_size,
+                teacher_padding_logprob=None
+                if padding is None
+                else padding[row.to(padding.device), col.to(padding.device)].to(device),
             )
             loss, student_mass, teacher_mass, tail = (
                 output.distribution_losses,

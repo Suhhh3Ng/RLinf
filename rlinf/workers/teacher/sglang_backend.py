@@ -38,16 +38,29 @@ class SGLangTeacherBackend(TeacherScoringBackend):
             "selected_token_logprob_vocab_size" in ServerArgs.__dataclass_fields__
         )
         if self.supports_position_scores:
+            # The scoring patch uses this width for normalization as well as ID bounds.
             options["selected_token_logprob_vocab_size"] = info.vocab_size
         self.engine = Engine(**options)
         return info
 
     async def score(self, request: TeacherScoreRequest) -> TeacherTargets:
         self.validate_request(request)
-        if request.selected_token_ids is not None:
+        full_head = self.reads_full_head(request)
+        if not full_head and request.selected_token_ids is not None:
             return await self.score_selected(request)
-        full = request.topk == -1
-        count = self.info.vocab_size if full else request.topk or 0
+        count = self.info.vocab_size if full_head else request.topk or 0
+        rows = await self._prefill_scores(request, count)
+        if 0 < count < self.info.effective_vocab_size and self.needs_topk_expansion(
+            request, rows
+        ):
+            expanded = self.expanded_topk_width(count)
+            if expanded > count:
+                del rows
+                rows = await self._prefill_scores(request, expanded)
+        return self.normalize(request, rows)
+
+    async def _prefill_scores(self, request: TeacherScoreRequest, count: int):
+        self.check_payload_budget(request, count)
         output = await self.engine.async_generate(
             input_ids=list(request.input_ids),
             sampling_params={"temperature": 1.0, "max_new_tokens": 1},
@@ -56,17 +69,15 @@ class SGLangTeacherBackend(TeacherScoringBackend):
             top_logprobs_num=count,
         )
         meta = output["meta_info"]
-        if request.topk is None:
-            rows = [
+        if count == 0:
+            return [
                 None if item[0] is None else {int(item[1]): float(item[0])}
                 for item in meta["input_token_logprobs"]
             ]
-        else:
-            rows = [
-                None if not row else {int(item[1]): float(item[0]) for item in row}
-                for row in meta["input_top_logprobs"]
-            ]
-        return self.normalize(request, rows)
+        return [
+            None if not row else {int(item[1]): float(item[0]) for item in row}
+            for row in meta["input_top_logprobs"]
+        ]
 
     async def score_selected(self, request: TeacherScoreRequest) -> TeacherTargets:
         """Score fixed rollout support in one prefill, gathering inside the engine."""
@@ -75,7 +86,8 @@ class SGLangTeacherBackend(TeacherScoringBackend):
                 "Student top-k requires the SGLang per-position scoring patch; "
                 "run bash requirements/patches/apply_sglang.sh in a SGLang 0.5.12.post1 environment"
             )
-        width = request.width(self.info.vocab_size)
+        width = request.width(self.info.effective_vocab_size)
+        self.check_payload_budget(request, width)
         # Prefill row t predicts input token t+1; the final row has no target.
         ids = [i for row in request.selected_token_ids[1:] for i in row] + [0] * width
         output = await self.engine.async_generate(

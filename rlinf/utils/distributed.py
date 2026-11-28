@@ -166,6 +166,11 @@ def compute_distillation_rollout_metrics(batch, group=None):
     }
     if "rewards" in batch:
         reward = batch["rewards"].detach().float()
+        reduce_device = (
+            "cpu"
+            if torch.distributed.get_backend(group) == "gloo"
+            else Worker.torch_platform.current_device()
+        )
         if "idx_to_traj" in batch:
             idx_to_traj = batch["idx_to_traj"]
             num_trajectories = max(idx_to_traj) + 1 if idx_to_traj else 0
@@ -180,16 +185,18 @@ def compute_distillation_rollout_metrics(batch, group=None):
             stats = torch.stack(
                 (
                     traj_rewards.sum(),
-                    reward.new_tensor(num_trajectories),
+                    (traj_counts > 0).sum().to(reward.dtype),
                     reward.sum(),
                     reward.new_tensor(reward.numel()),
                 )
             )
+            stats = stats.to(reduce_device)
             torch.distributed.all_reduce(stats, group=group)
             metrics["reward_scores_traj"] = (stats[0] / stats[1].clamp_min(1)).item()
             metrics["reward_scores"] = (stats[2] / stats[3].clamp_min(1)).item()
         else:
             stats = torch.stack((reward.sum(), reward.new_tensor(reward.numel())))
+            stats = stats.to(reduce_device)
             torch.distributed.all_reduce(stats, group=group)
             metrics["reward_scores"] = (stats[0] / stats[1].clamp_min(1)).item()
     return metrics, total_prompt_lengths, total_decode_lengths
