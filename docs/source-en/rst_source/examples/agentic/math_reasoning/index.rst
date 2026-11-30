@@ -1,10 +1,16 @@
 Reasoning
 =========
 
-Train language and vision-language models on single-turn math and multimodal reasoning benchmarks with GRPO or PPO using Megatron or FSDP actors and SGLang or vLLM rollout. Pick a model family and algorithm below.
+Train language and vision-language models on single-turn math and multimodal reasoning benchmarks with GRPO, PPO, or OPD using Megatron or FSDP actors and SGLang or vLLM rollout. Pick a model family and algorithm below.
 
 .. grid:: 1 2 2 2
    :gutter: 3
+
+   .. grid-item-card:: LLM On-Policy Distillation (OPD)
+      :link: opd
+      :link-type: doc
+
+      Synchronous and asynchronous on-policy distillation on Student-generated reasoning trajectories using frozen Teachers.
 
    .. grid-item-card:: Moonlight-16B (MoE GRPO)
       :link: moonlight
@@ -30,18 +36,12 @@ Train language and vision-language models on single-turn math and multimodal rea
 
       Vision-language GRPO training on geometric reasoning (Geo3K) with FSDP and SGLang.
 
-   .. grid-item-card:: LLM On-Policy Distillation (OPD)
-      :link: opd
-      :link-type: doc
-
-      Synchronous on-policy distillation on Student-generated reasoning trajectories using frozen Teachers.
-
 .. toctree::
    :hidden:
    :maxdepth: 1
 
+   LLM On-Policy Distillation (OPD) <opd>
    Moonlight-16B (MoE GRPO) <moonlight>
    Qwen2.5 Math (GRPO) <reasoning>
    Qwen2.5 Math (PPO) <reasoning_ppo>
-   LLM On-Policy Distillation (OPD) <opd>
    Qwen3-VL Visual Reasoning (Geo3K) <../qwen3_vl_geo3k>

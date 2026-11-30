@@ -1,15 +1,12 @@
-LLM On-Policy Distillation
-==========================
+LLM On-Policy Distillation (OPD)
+================================
 
-Train a Student on its own math-reasoning responses with scores from a frozen
-Teacher. The recipes cover synchronous FSDP and asynchronous MC4 training.
+Train a Student on its own math-reasoning responses using scores from a frozen Teacher. This page covers three runnable recipes: 6-GPU synchronous FSDP (top-k KL), 8-GPU synchronous MC4 (4-candidate Monte Carlo policy gradient), and 4-GPU asynchronous MC4.
 
 Overview
 --------
 
-The Student generates each response. The Teacher scores those same contexts,
-and the Actor updates only the Student. You can train from Teacher scores alone
-or combine distillation with the task's reinforcement-learning objective.
+The Student generates responses, one or more frozen Teachers score those same contexts, and the Actor updates only the Student. You can train from Teacher scores alone or combine distillation with task rewards; for multi-teacher tool-calling and math distillation, see :doc:`EnvScaler <../envscaler>`.
 
 .. grid:: 2 4 4 4
    :gutter: 2
@@ -17,7 +14,7 @@ or combine distillation with the task's reinforcement-learning objective.
    .. grid-item-card:: Model
       :text-align: center
 
-      Qwen2.5 Student and a tokenizer-compatible Teacher
+      DeepSeek-R1-Distill-Qwen (1.5B / 7B) · Qwen3.5 (2B / 35B-A3B)
 
    .. grid-item-card:: Algorithm
       :text-align: center
@@ -27,184 +24,63 @@ or combine distillation with the task's reinforcement-learning objective.
    .. grid-item-card:: Data
       :text-align: center
 
-      AReaL-boba math prompts
+      AReaL-boba · DAPO-Math-17k
 
    .. grid-item-card:: Hardware
       :text-align: center
 
-      6 GPUs for sync FSDP, 8 for sync MC4, or 4 for async MC4
+      6×GPU (sync FSDP) · 8×GPU (sync MC4) · 4×GPU (async MC4)
 
-| **Prerequisites:** :doc:`Installation <../../../start/installation>` · One node with the GPUs listed in the recipe.
+| **What you'll do:** install the vLLM or SGLang stack → download the Student, Teacher, and dataset → launch sync or async OPD → export and evaluate checkpoints.
+| **Prerequisites:** :doc:`Installation & Hardware </rst_source/start/installation>` · One node with 4, 6, or 8 GPUs depending on the recipe (80 GB GPUs recommended for Qwen3.5-35B-A3B) · Custom Teacher/Student pairs must share token IDs.
 
 .. list-table:: Tasks
    :header-rows: 1
-   :widths: 25 40 35
+   :widths: 17 28 29 26
 
-   * - Task
+   * - Recipe
      - Config
-     - Training
-   * - Math reasoning
+     - Models & Data
+     - Backend & GPUs
+   * - Sync FSDP (top-k KL)
      - ``qwen2.5-1.5b-opd-fsdp``
-     - FSDP Actor, vLLM rollout and Teacher; synchronous updates
-
-How Distillation Works
-----------------------
-
-With ``runner.execution_mode: sync``, each round generates responses with the
-current Student, obtains Teacher scores, and finishes the Student update
-before the next rollout. Teachers keep their checkpoints throughout training.
-When several Teachers are configured, the sample's routing key selects one.
-
-For distribution objectives, ``topk_source`` chooses the model that ranks candidates. Each position selects the K highest-ranked valid IDs. The other model scores those IDs. Student ranking uses candidates from the original rollout.
-
-Teacher and Student each normalize over their physical output head. Full targets combine the head columns outside the effective vocabulary into a padding bucket. Tail objectives use the same bucket when K equals the effective vocabulary size. For a KL denominator with an empty bucket, training uses ``tail_mass_eps`` for that side. Tensor-parallel alignment columns sit outside the physical head.
-
-Teacher and Student share the complete token-to-ID mapping. IDs are contiguous and start at zero. Each output head covers every ID in the mapping. EOS settings, chat templates, and physical head widths can differ. Use the Student tokenizer for Actor and rollout. Allow one extra token in the Teacher context beyond the longest prompt and response.
-
-Allocate Teacher Devices
-------------------------
-
-Reserve explicit devices for the frozen Teacher alongside the Student
-allocation. The supplied config uses GPU ranks 0–3 for Actor, rollout, and
-reward, and ranks 4–5 for one tensor-parallel Teacher replica:
-
-.. code-block:: yaml
-
-   cluster:
-     component_placement:
-       actor,rollout,reward: 0-3
-       teacher_default: 4-5
-   distillation:
-     enabled: true
-     teacher_models:
-       default:
-         model_path: /path/to/teacher
-         num_replicas: 1
-         inference:
-           backend: vllm
-           tensor_parallel_size: 2
-           pipeline_parallel_size: 1
-           max_model_len: 32768
-
-The placement key is ``teacher_<model key>``. Allocate
-``num_replicas × tensor_parallel_size × pipeline_parallel_size`` GPUs, with
-each replica on one node. Teacher devices must be disjoint from every Student
-component; use explicit ranges in place of ``all``. Keep
-``cluster.auto_scheduler: false`` if you configure that option. See
-:doc:`Component placement <../../../concepts/placement>` for placement
-syntax.
-
-Choose the Objective
---------------------
-
-Start with the example's ``forward_kl_topk`` objective and ``topk: 64``. The
-following modes are selected under ``distillation.distillation_loss``:
-
-.. list-table:: Supported Objectives
-   :header-rows: 1
-   :widths: 35 65
-
-   * - ``loss_mode``
-     - Requirements
-   * - ``forward_kl_topk``, ``forward_kl_topk_tail``
-     - Requires ``use_policy_gradient: false``. Positive ``topk`` uses Teacher or Student ranking. ``topk: -1`` covers the full vocabulary.
-   * - ``reverse_kl_topk``, ``reverse_kl_topk_tail``
-     - Requires ``use_policy_gradient: false``. Positive ``topk`` uses Student ranking. ``topk: -1`` covers the full vocabulary.
-   * - ``k1`` (``kl``)
-     - Sampled-token objective; requires ``use_policy_gradient: true``.
-   * - ``k2`` (``mse``), ``k3`` (``low_var_kl``), ``abs``
-     - Sampled-token objectives; support direct or policy-gradient training.
-
-Tail modes account for probability mass outside the selected support. Full
-vocabulary targets can require substantial host memory and transfer bandwidth;
-``inference.max_payload_bytes`` bounds each Teacher request. Reverse, tail, and
-full-vocabulary modes require ``log_prob_min_clamp: null``. All modes currently
-use ``policy_loss_mode: vanilla`` and text-only inputs.
-
-Set ``use_policy_gradient: true`` to use policy gradients with a sampled-token
-objective. Use these settings in ``algorithm.sampling_params``:
-
-.. code-block:: yaml
-
-   do_sample: true
-   temperature: 1.0
-   top_p: 1.0
-   top_k: -1
-   min_new_tokens: 0
-   repetition_penalty: 1.0
-
-Use the same values in rollout and per-request SGLang sampling overrides.
-``top_k: 0`` also disables top-k sampling. The Actor uses the algorithm
-temperature even with rollout overrides. The Teacher scores raw model
-probabilities.
-
-Policy-gradient training also requires old Student logprobs. For synchronous
-single-sample training, set either
-``rollout.return_logprobs: true`` to collect them during generation or
-``algorithm.recompute_logprobs: true`` to recompute them before the Actor update.
-The supplied config disables both for direct distillation.
-
-For joint training, set ``use_task_rewards: true`` and configure the task's
-reward, advantage, and PPO settings as in :doc:`reasoning`. The objective is
-the task loss plus ``distillation_loss_coef`` times the distillation loss;
-pure distillation uses coefficient one. Task and Teacher masks have independent
-normalization. Entropy and reference-KL regularizers retain task token weighting
-when ``algorithm.use_valid_token_scale: true``. If rejection sampling removes
-every sequence on any Actor rank, all Actor ranks skip that round's update and
-report ``rollout/skipped_empty_batch``.
-
-Sample Multiple Tokens per Position
------------------------------------
-
-For sampled-token policy gradients, ``distillation.distillation_loss.mc_k`` sets the number of candidates per position and defaults to 1. MC4 keeps the token SGLang emits and draws three more with replacement from the Student distribution conditioned on valid IDs. Only the emitted token extends the context.
-
-Each candidate keeps its full-head behavior logprob. Teacher scoring, advantages, and PPO ratios also use full-head scores. The Actor gives each draw equal weight without a correction for the mass of valid IDs.
-
-If generation emits an out-of-range ID, training keeps the valid prefix and marks the turn unfinished. Multi-turn agents skip subsequent turns that depend on the truncated suffix. Independent branches can still train.
-
-Run with Separate Actor and Rollout GPUs
-----------------------------------------
-
-Use ``qwen3.5-2b-async-opd-mc4-pg-fsdp2-sglang`` for continuous generation.
-It sets ``runner.execution_mode: separate_async`` and places the FSDP Actor
-on GPU 0, the SGLang rollout server on GPU 1, and the frozen Teacher on GPUs
-2 and 3. Use either MC-K or the single sampled token for policy gradients.
-Finite Student top-k requires synchronous execution.
-
-Once Teacher scoring finishes for every retained response in a prompt group,
-the buffer queues that group for training. The Actor takes batches in completion
-order while rollout and the Teacher continue on later groups. Set
-``rollout.return_logprobs: true`` and ``algorithm.recompute_logprobs: false``.
-Long responses may span weight updates, and each candidate keeps the behavior
-logprob from the Student version that drew it.
-
-``algorithm.staleness_threshold`` caps unfinished groups at
-``(staleness_threshold + 1) * data.rollout_batch_size``. Each group holds a slot
-from rollout start through Teacher scoring, buffering, and training until the
-updated weights are published. A threshold of 1 admits at most two batches. Set
-``agentloop.max_actor_accept_staleness`` to drop groups whose version age
-exceeds that limit; by default, completed older groups remain eligible for
-training.
+     - DeepSeek-R1-Distill-Qwen-1.5B ← 7B · AReaL-boba
+     - FSDP + vLLM · 6 GPUs (0–3 Student, 4–5 Teacher)
+   * - Sync MC4 (4-candidate PG)
+     - ``qwen3.5-2b-opd-mc4-pg-fsdp2-sglang``
+     - Qwen3.5-2B ← Qwen3.5-35B-A3B · DAPO-Math-17k
+     - FSDP2 + SGLang · 8 GPUs (2–7 Student, 0–1 Teacher)
+   * - Async MC4 (4-candidate PG)
+     - ``qwen3.5-2b-async-opd-mc4-pg-fsdp2-sglang``
+     - Qwen3.5-2B ← Qwen3.5-35B-A3B · DAPO-Math-17k
+     - FSDP2 + SGLang · 4 GPUs (0 Actor, 1 Rollout, 2–3 Teacher)
 
 Setup and Run
 -------------
 
-Run your chosen recipe from the RLinf root. See :doc:`Installation <../../../start/installation>` for system requirements. MC4 uses SGLang ``0.5.12.post1`` with the scoring patch. The installer applies it automatically. For manual installations, run ``bash requirements/patches/apply_sglang.sh``.
+In mainland China, append ``--use-mirror`` to ``install.sh`` and run ``export HF_ENDPOINT=https://hf-mirror.com`` before ``hf download``. Prebuilt images are available on `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__.
+
+.. _opd-sglang-patch:
+
+Multi-candidate MC-K (such as MC4) and Student top-k objectives use SGLang ``0.5.12.post1`` with the per-position scoring patch. ``requirements/install.sh`` applies it automatically; for manual installations, run ``bash requirements/patches/apply_sglang.sh``.
 
 .. tab-set::
 
    .. tab-item:: Sync FSDP (6 GPUs)
 
-      Actor, rollout, and reward use GPUs 0–3. The Teacher uses GPUs 4–5.
+      Actor, rollout, and reward use GPUs 0–3; the frozen Teacher uses GPUs 4–5.
 
-      Install and activate the training environment.
+      **1. Install**
 
       .. code-block:: bash
 
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
          bash requirements/install.sh agentic --engine vllm --venv .venv-opd-vllm
          source .venv-opd-vllm/bin/activate
 
-      Download the models and training data.
+      **2. Download**
+
+      Download the Student, Teacher, and AReaL-boba prompts. ``qwen2.5-1.5b-opd-fsdp.yaml`` points directly to these ``./`` paths, so no path overrides are required at launch:
 
       .. code-block:: bash
 
@@ -213,7 +89,9 @@ Run your chosen recipe from the RLinf root. See :doc:`Installation <../../../sta
          hf download inclusionAI/AReaL-boba-Data AReaL-boba-106k.jsonl \
            --repo-type dataset --local-dir ./AReaL-boba-Data
 
-      Launch training.
+      **3. Launch**
+
+      Launch with the math reasoning script:
 
       .. code-block:: bash
 
@@ -221,38 +99,30 @@ Run your chosen recipe from the RLinf root. See :doc:`Installation <../../../sta
 
    .. tab-item:: Sync MC4 (8 GPUs)
 
-      The Student uses GPUs 2–7. The Teacher uses GPUs 0–1.
+      Actor, rollout, and reward use GPUs 2–7; the frozen Teacher uses GPUs 0–1.
 
-      Install and activate the training environment.
+      **1. Install**
 
       .. code-block:: bash
 
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
          bash requirements/install.sh agentic --engine sglang --venv .venv-opd-sglang
          source .venv-opd-sglang/bin/activate
 
-      Download the Student and Teacher models.
+      **2. Download**
+
+      Download the Student and Teacher models:
 
       .. code-block:: bash
 
          hf download Qwen/Qwen3.5-2B --local-dir ./Qwen3.5-2B
          hf download Qwen/Qwen3.5-35B-A3B --local-dir ./Qwen3.5-35B-A3B
 
-      Convert DAPO to JSONL, preserving the nested prompt and reference answer.
+      .. include:: ../_dapo_prepare.rst
 
-      .. code-block:: bash
+      **3. Launch**
 
-         hf download BytedTsinghua-SIA/DAPO-Math-17k data/dapo-math-17k.parquet \
-           --repo-type dataset --local-dir ./DAPO-Math-17k
-         python - <<'PY' > DAPO-17K.jsonl
-         import json
-         import pyarrow.parquet as pq
-
-         for batch in pq.ParquetFile("DAPO-Math-17k/data/dapo-math-17k.parquet").iter_batches():
-             for row in batch.to_pylist():
-                 print(json.dumps(row, ensure_ascii=False))
-         PY
-
-      Launch training.
+      Pass the local model and dataset paths via Hydra overrides to the math reasoning script:
 
       .. code-block:: bash
 
@@ -265,38 +135,19 @@ Run your chosen recipe from the RLinf root. See :doc:`Installation <../../../sta
 
    .. tab-item:: Async MC4 (4 GPUs)
 
-      The Actor uses GPU 0, rollout uses GPU 1, and the Teacher uses GPUs 2–3. You can reuse the SGLang environment and downloads.
+      Actor uses GPU 0, SGLang rollout uses GPU 1, and the frozen Teacher uses GPUs 2–3.
 
-      Install and activate the training environment.
+      **1. Reuse Environment and Data**
+
+      Reuse ``.venv-opd-sglang``, ``./Qwen3.5-2B``, ``./Qwen3.5-35B-A3B``, and ``./DAPO-17K.jsonl`` from the **Sync MC4 (8 GPUs)** tab, then activate the environment:
 
       .. code-block:: bash
 
-         bash requirements/install.sh agentic --engine sglang --venv .venv-opd-sglang
          source .venv-opd-sglang/bin/activate
 
-      Download the Student and Teacher models.
+      **2. Launch**
 
-      .. code-block:: bash
-
-         hf download Qwen/Qwen3.5-2B --local-dir ./Qwen3.5-2B
-         hf download Qwen/Qwen3.5-35B-A3B --local-dir ./Qwen3.5-35B-A3B
-
-      Convert DAPO to JSONL, preserving the nested prompt and reference answer.
-
-      .. code-block:: bash
-
-         hf download BytedTsinghua-SIA/DAPO-Math-17k data/dapo-math-17k.parquet \
-           --repo-type dataset --local-dir ./DAPO-Math-17k
-         python - <<'PY' > DAPO-17K.jsonl
-         import json
-         import pyarrow.parquet as pq
-
-         for batch in pq.ParquetFile("DAPO-Math-17k/data/dapo-math-17k.parquet").iter_batches():
-             for row in batch.to_pylist():
-                 print(json.dumps(row, ensure_ascii=False))
-         PY
-
-      Launch training.
+      Start separate-GPU asynchronous MC4 training:
 
       .. code-block:: bash
 
@@ -307,17 +158,125 @@ Run your chosen recipe from the RLinf root. See :doc:`Installation <../../../sta
            distillation.teacher_models.default.model_path=./Qwen3.5-35B-A3B \
            'data.train_data_paths=[./DAPO-17K.jsonl]'
 
-Training loads the frozen Teacher, generates responses, and updates the Actor. Both MC4 recipes leave the validation dataset unset.
+.. _opd-eval:
+
+Evaluate Qwen3.5 MC4 Checkpoints
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Both MC4 presets leave ``data.val_data_paths`` unset, and async runs require offline evaluation. Export an FSDP2 checkpoint with ``examples/reasoning/export_qwen3_5_to_hf.py`` and evaluate the base and trained models with ``examples/reasoning/run_eval_math.sh`` under identical sampling settings.
+
+.. dropdown:: Export and run standalone math evaluation
+
+   ``eval_qwen3.5-2b-dapo`` uses GPUs 0–3 and evaluates the first 200 questions of ``./DAPO-17K.jsonl`` with 4 samples per question at temperature 1.0 (seed 42). Evaluate the base Student first:
+
+   .. code-block:: bash
+
+      bash examples/reasoning/run_eval_math.sh eval_qwen3.5-2b-dapo \
+        rollout.model.model_path=./Qwen3.5-2B \
+        'data.val_data_paths=[./DAPO-17K.jsonl]' \
+        runner.experiment_name=qwen3.5-2b-base
+
+   Both MC4 configs train for 160 steps and save every 40 steps, writing ``full_weights.pt`` at steps 40, 80, 120, and 160. Set ``EXPERIMENT_NAME`` to ``qwen3.5-2b-opd-mc4-pg`` (sync) or ``qwen3.5-2b-async-opd-mc4-pg`` (async) and export a checkpoint:
+
+   .. code-block:: bash
+
+      EXPERIMENT_NAME=qwen3.5-2b-opd-mc4-pg
+      OPD_STEP=160
+      python examples/reasoning/export_qwen3_5_to_hf.py \
+        --base-model ./Qwen3.5-2B \
+        --weights "./logs/${EXPERIMENT_NAME}/checkpoints/global_step_${OPD_STEP}/actor/model_state_dict/full_weights.pt" \
+        --output-dir "./${EXPERIMENT_NAME}-step${OPD_STEP}"
+
+   Evaluate the exported model on the same validation set:
+
+   .. code-block:: bash
+
+      bash examples/reasoning/run_eval_math.sh eval_qwen3.5-2b-dapo \
+        rollout.model.model_path="./${EXPERIMENT_NAME}-step${OPD_STEP}" \
+        'data.val_data_paths=[./DAPO-17K.jsonl]' \
+        runner.experiment_name="${EXPERIMENT_NAME}-step${OPD_STEP}"
+
+   The script writes aggregated results to ``./logs/math-eval/summary.json`` and ``./logs/math-eval/summary.csv``, and per-question outputs to ``./logs/math-eval/<experiment_name>/DAPO-17K.jsonl``.
+
+   For external benchmarks, switch the config name to ``eval_qwen3.5-2b`` (AIME2025), ``eval_qwen3.5-2b-aime2026``, or ``eval_qwen3.5-2b-math500`` and pass a local Parquet or JSONL benchmark file through ``data.val_data_paths``.
+
+Configuration Reference
+~~~~~~~~~~~~~~~~~~~~~~~
+
+.. dropdown:: Teacher device placement and compatibility (optional)
+
+   Reserve explicit GPUs for each frozen Teacher under ``cluster.component_placement`` using the key ``teacher_<model key>``. In the 6-GPU FSDP recipe, GPUs 0–3 run Student components and GPUs 4–5 run one tensor-parallel Teacher replica:
+
+   .. code-block:: yaml
+
+      cluster:
+        component_placement:
+          actor,rollout,reward: 0-3
+          teacher_default: 4-5
+      distillation:
+        enabled: true
+        teacher_models:
+          default:
+            model_path: ./DeepSeek-R1-Distill-Qwen-7B
+            num_replicas: 1
+            inference:
+              backend: vllm
+              tensor_parallel_size: 2
+              pipeline_parallel_size: 1
+              max_model_len: 32768
+
+   - **Device allocation:** allocate ``num_replicas × tensor_parallel_size × pipeline_parallel_size`` GPUs with each replica on one node. Teacher devices must be disjoint from every Student component (use explicit ranges instead of ``all``). Keep ``cluster.auto_scheduler: false`` if present. See :doc:`Component placement </rst_source/concepts/placement>` for syntax.
+   - **Multi-teacher routing:** configure multiple entries under ``distillation.teacher_models`` and route each sample by ``distillation.teacher_key``.
+   - **Tokenizer compatibility:** Teacher and Student must share the full contiguous token-to-ID mapping starting at 0. Each output head may be wider (for example, padded) as long as it covers every mapped ID, and EOS settings and chat templates may differ. Actor and rollout use the Student tokenizer, and the Teacher's ``max_model_len`` must allow at least one extra token beyond the longest prompt plus response.
+
+.. dropdown:: Distillation objectives, sampling, and joint RL training (optional)
+
+   All objective keys below live under ``distillation.distillation_loss`` unless another prefix is shown. The 6-GPU recipe starts with ``loss_mode: forward_kl_topk`` and ``topk: 64``:
+
+   .. list-table:: Supported Objectives
+      :header-rows: 1
+      :widths: 35 65
+
+      * - ``loss_mode``
+        - Requirements
+      * - ``forward_kl_topk``, ``forward_kl_topk_tail``
+        - Direct distillation (``use_policy_gradient: false``). Positive ``topk`` uses Teacher or Student ranking (``topk_source``); ``topk: -1`` covers the full vocabulary.
+      * - ``reverse_kl_topk``, ``reverse_kl_topk_tail``
+        - Direct distillation (``use_policy_gradient: false``). Positive ``topk`` uses Student ranking; ``topk: -1`` covers the full vocabulary.
+      * - ``k1`` (``kl``)
+        - Sampled-token objective; requires ``use_policy_gradient: true``.
+      * - ``k2`` (``mse``), ``k3`` (``low_var_kl``), ``abs``
+        - Sampled-token objectives; support direct or policy-gradient training.
+
+   Tail modes include probability mass outside the top-k support. Full-vocabulary targets can consume large host memory and transfer bandwidth, bounded per request by ``inference.max_payload_bytes``. Reverse, tail, and full-vocabulary modes require ``log_prob_min_clamp: null``. All modes use ``policy_loss_mode: vanilla`` and text-only inputs.
+
+   When ``use_policy_gradient: true``, configure ``algorithm.sampling_params`` (and any rollout or per-request SGLang sampling overrides) as below (``top_k: 0`` also disables top-k):
+
+   .. code-block:: yaml
+
+      do_sample: true
+      temperature: 1.0
+      top_p: 1.0
+      top_k: -1
+      min_new_tokens: 0
+      repetition_penalty: 1.0
+
+   Policy-gradient training requires old Student logprobs: for synchronous single-sample runs, enable either ``rollout.return_logprobs: true`` or ``algorithm.recompute_logprobs: true`` (the direct-distillation FSDP recipe disables both).
+
+   To combine distillation with task RL, set ``distillation.distillation_loss.use_task_rewards: true`` and configure the reward, advantage, and PPO fields as in :doc:`Qwen2.5 Math (PPO) <reasoning_ppo>` and :doc:`Training configuration </rst_source/reference/configuration>`. The combined objective adds ``distillation_loss_coef`` times the distillation loss to the task loss, while ``algorithm.use_valid_token_scale: true`` keeps task token weighting on entropy and reference-KL regularizers.
+
+.. dropdown:: Multi-sample MC-K and asynchronous staleness tuning (optional)
+
+   - **Multi-sample MC-K:** for sampled-token policy gradients, ``distillation.distillation_loss.mc_k`` sets the number of candidate tokens scored per position (default ``1``). With ``mc_k: 4`` (MC4), SGLang keeps the emitted token to extend the context and draws three more candidates with replacement from the Student distribution over valid IDs; the Actor averages all ``mc_k`` candidates with equal weight.
+   - **Separate-GPU async execution:** ``qwen3.5-2b-async-opd-mc4-pg-fsdp2-sglang`` sets ``runner.execution_mode: separate_async`` and overlaps rollout, Teacher scoring, and Actor updates. Async mode supports sampled-token policy-gradient objectives (single-sample or MC-K) and requires ``rollout.return_logprobs: true`` with ``algorithm.recompute_logprobs: false``; direct top-k distribution objectives require synchronous execution.
+   - **Staleness control:** ``algorithm.staleness_threshold`` caps unfinished prompt groups at ``(staleness_threshold + 1) * data.rollout_batch_size`` (a threshold of 1 allows at most two in-flight batches). Set ``agentloop.max_actor_accept_staleness`` to drop completed groups whose weight version gap exceeds that limit. See :doc:`Async Agentic RL </rst_source/guides/async_agentic>` for async tuning concepts.
 
 Visualization and Results
 -------------------------
 
-Watch ``actor/training/distillation/loss`` and
-``actor/training/distillation/token_count`` for synchronous runs, or
-``train/distillation/loss`` and ``train/distillation/token_count`` for
-separate-GPU async runs, in the configured TensorBoard log directory. The first
-measures the configured objective, and the second confirms how many response
-tokens contribute. Compare validation task rewards against the Student
-checkpoint under the same evaluation settings; this example does not prescribe
-an expected improvement. See :doc:`Training metrics
-<../../../reference/metrics>` for the shared rollout and training metrics.
+Inspect distillation metrics in TensorBoard: run ``tensorboard --logdir ./logs`` for the Sync MC4 and Async MC4 recipes, or ``tensorboard --logdir ../results`` for the Sync FSDP recipe.
+
+- **Sync recipes:** watch ``actor/training/distillation/loss`` and ``actor/training/distillation/token_count``.
+- **Async MC4:** watch ``train/distillation/loss`` and ``train/distillation/token_count``.
+
+In a healthy run, ``token_count`` stays positive across steps and the distillation loss trends downward. To compare base and distilled accuracy, follow :ref:`Evaluate Qwen3.5 MC4 Checkpoints <opd-eval>` and compare ``pass@1`` and ``pass@4`` in ``./logs/math-eval/summary.json`` under the same validation set and sampling settings. See :doc:`Training metrics </rst_source/reference/metrics>` for shared rollout and training metrics.

@@ -1,12 +1,12 @@
-LLM On-Policy 蒸馏
-===================
+LLM On-Policy 蒸馏（OPD）
+=========================
 
-本示例介绍如何用冻结 Teacher 的评分，在 Student 自己生成的数学推理回答上训练语言模型。从同步 FSDP 配置出发，先准备兼容的模型和独立的 Teacher GPU，再选择分布损失或采样 token 目标并启动训练。
+用冻结 Teacher 的评分，在 Student 自生成的数学推理回答上做 on-policy 蒸馏。本页提供三套可直接运行的配方：6 卡同步 FSDP（top-k KL）、8 卡同步 MC4（4 候选采样 policy gradient）与 4 卡异步 MC4。
 
 概览
 ----
 
-Student 生成回答，Teacher 对相同上下文打分，Actor 根据评分更新 Student。训练既可以只使用蒸馏信号，也可以结合任务奖励，同时优化强化学习目标。
+Student 生成回答，一个或多个冻结 Teacher 对同一上下文打分，Actor 只更新 Student。训练可以只使用蒸馏信号，也可以结合任务奖励联合优化；多 Teacher 工具调用与数学混合蒸馏见 :doc:`EnvScaler <../envscaler>`。
 
 .. grid:: 2 4 4 4
    :gutter: 2
@@ -14,7 +14,7 @@ Student 生成回答，Teacher 对相同上下文打分，Actor 根据评分更�
    .. grid-item-card:: 模型
       :text-align: center
 
-      Qwen2.5 Student 与 tokenizer 兼容的 Teacher
+      DeepSeek-R1-Distill-Qwen（1.5B / 7B）· Qwen3.5（2B / 35B-A3B）
 
    .. grid-item-card:: 算法
       :text-align: center
@@ -24,138 +24,63 @@ Student 生成回答，Teacher 对相同上下文打分，Actor 根据评分更�
    .. grid-item-card:: 数据
       :text-align: center
 
-      AReaL-boba 数学题目
+      AReaL-boba · DAPO-Math-17k
 
    .. grid-item-card:: 硬件
       :text-align: center
 
-      同步 FSDP 用 6 张 GPU，同步 MC4 用 8 张，异步 MC4 用 4 张
+      6×GPU（同步 FSDP）· 8×GPU（同步 MC4）· 4×GPU（异步 MC4）
 
-| **前置条件：** :doc:`安装指南 <../../../start/installation>` · 单节点，GPU 数量见所选配方。
+| **你将完成：** 安装 vLLM 或 SGLang 环境 → 下载 Student、Teacher 与数据集 → 启动同步或异步 OPD 训练 → 导出并评测 checkpoint。
+| **前置条件：** :doc:`安装与硬件参考 </rst_source/start/installation>` · 单节点，按所选配方准备 4、6 或 8 张 GPU（Qwen3.5-35B-A3B 建议 80 GB 显存 GPU）· 自定义师生模型组合须共享 token ID 映射。
 
 .. list-table:: 任务
    :header-rows: 1
-   :widths: 25 40 35
+   :widths: 17 28 29 26
 
-   * - 任务
-     - 配置
-     - 训练方式
-   * - 数学推理
+   * - 配方
+     - 配置文件
+     - 模型与数据
+     - 后端与 GPU
+   * - 同步 FSDP（top-k KL）
      - ``qwen2.5-1.5b-opd-fsdp``
-     - FSDP Actor，vLLM rollout 与 Teacher，同步更新
-
-蒸馏流程
---------
-
-将 ``runner.execution_mode`` 设为 ``sync`` 后，每轮先用当前 Student 生成回答，再获取 Teacher 评分，完成 Student 更新后才开始下一轮 rollout。Teacher 在整个训练过程中保持初始权重；配置多个 Teacher 时，样本按路由键选择对应模型。
-
-分布目标通过 ``topk_source`` 指定用哪一方的概率选择候选。每个生成位置选出概率最高的 K 个有效 token ID，再由另一方在同一上下文中评分。按 Student 概率排序时，使用 rollout 记录的候选 ID。
-
-Teacher 和 Student 都按各自的物理输出头归一化。完整目标把有效词表外的物理输出列合成一个 padding 尾桶。K 等于有效词表大小时，带 tail 的目标使用同一个尾桶。KL 分母一侧的尾桶为空时，训练用 ``tail_mass_eps`` 近似零概率。Tensor parallel 的对齐补齐列不计入物理输出头。
-
-Teacher 和 Student 必须共享完整的 token 到 ID 映射。有效 ID 从 0 连续编号，两个输出头都要覆盖这段范围。EOS 设置、聊天模板和输出头宽度可以不同。Actor 和 rollout 使用 Student 的 tokenizer。Teacher 的上下文至少比最长 prompt 加回答多容纳一个 token。
-
-分配 Teacher 设备
------------------
-
-为 Teacher 单独预留 GPU，并显式指定 Student 的设备范围。示例把 GPU rank 0–3 分配给 Actor、rollout 和 reward，把 rank 4–5 分配给一个 tensor parallel 大小为 2 的 Teacher 副本：
-
-.. code-block:: yaml
-
-   cluster:
-     component_placement:
-       actor,rollout,reward: 0-3
-       teacher_default: 4-5
-   distillation:
-     enabled: true
-     teacher_models:
-       default:
-         model_path: /path/to/teacher
-         num_replicas: 1
-         inference:
-           backend: vllm
-           tensor_parallel_size: 2
-           pipeline_parallel_size: 1
-           max_model_len: 32768
-
-placement 的 key 为 ``teacher_<model key>``。所需 GPU 总数等于 ``num_replicas × tensor_parallel_size × pipeline_parallel_size``，每个副本的设备必须位于同一节点。Teacher 设备不能与任何 Student 组件重叠，因此应使用明确的 rank 范围代替 ``all``。如果配置了 ``cluster.auto_scheduler``，将其设为 ``false``。设备分配语法见 :doc:`组件放置 <../../../concepts/placement>`。
-
-选择训练目标
-------------
-
-可以先使用示例默认的 ``forward_kl_topk`` 和 ``topk: 64``。在 ``distillation.distillation_loss`` 下选择以下目标：
-
-.. list-table:: 支持的目标
-   :header-rows: 1
-   :widths: 35 65
-
-   * - ``loss_mode``
-     - 配置要求
-   * - ``forward_kl_topk``、``forward_kl_topk_tail``
-     - 要求 ``use_policy_gradient: false``。正数 ``topk`` 可选 Teacher 或 Student 排名，``topk: -1`` 覆盖完整词表。
-   * - ``reverse_kl_topk``、``reverse_kl_topk_tail``
-     - 要求 ``use_policy_gradient: false``。正数 ``topk`` 使用 Student 排名，``topk: -1`` 覆盖完整词表。
-   * - ``k1``\ （``kl``）
-     - 采样 token 目标，要求 ``use_policy_gradient: true``。
-   * - ``k2``\ （``mse``）、``k3``\ （``low_var_kl``）、``abs``
-     - 采样 token 目标，可直接优化，也可使用 policy gradient。
-
-带 tail 的目标还会计算所选集合之外的概率质量。完整词表目标可能占用大量主机内存和传输带宽，``inference.max_payload_bytes`` 用于限制单个 Teacher 请求的大小。reverse、tail 和完整词表目标要求 ``log_prob_min_clamp: null``。所有目标当前均使用 ``policy_loss_mode: vanilla``，输入限于文本。
-
-采样 token 目标可以用 ``use_policy_gradient: true`` 启用 policy gradient。采样参数 ``algorithm.sampling_params`` 需采用以下设置。
-
-.. code-block:: yaml
-
-   do_sample: true
-   temperature: 1.0
-   top_p: 1.0
-   top_k: -1
-   min_new_tokens: 0
-   repetition_penalty: 1.0
-
-Rollout 和 SGLang 单次请求的采样覆盖项也使用相同值。``top_k: 0`` 同样可以关闭 top-k 采样。Actor 始终使用算法配置中的温度，Teacher 则按模型的原始概率评分。
-
-Policy-gradient 训练还需获取旧 Student 的 logprob。同步单样本训练设置 ``rollout.return_logprobs: true`` 可在生成时收集，设置 ``algorithm.recompute_logprobs: true`` 可在 Actor 更新前重新计算，两者至少开启一项。示例默认采用直接蒸馏，因此关闭了这两项。
-
-联合训练需设置 ``use_task_rewards: true``，并按 :doc:`reasoning` 配置任务奖励、advantage 和 PPO 参数。总目标为任务损失加上 ``distillation_loss_coef`` 倍的蒸馏损失；纯蒸馏模式的系数固定为 1。任务与 Teacher 的 mask 分别归一化。开启 ``algorithm.use_valid_token_scale`` 后，entropy 和 reference-KL 正则项也按任务的有效 token 加权。如果拒绝采样导致任一 Actor rank 的序列全部被过滤，所有 Actor rank 会共同跳过本轮更新，并记录 ``rollout/skipped_empty_batch``。
-
-每个位置采样多个 token
-----------------------
-
-采样 token 的 policy-gradient 目标通过 ``distillation.distillation_loss.mc_k`` 控制每个位置的候选数，默认为 1。MC4 保留 SGLang 原生采样得到的 token，并在有效词表上按条件分布有放回地再抽三个。只有原生采样的 token 会扩展上下文。
-
-Rollout 为每个候选记录采样时的 logprob，按整个模型输出头归一化。Teacher 评分和 Actor 计算 advantage、PPO ratio 时也按各自的整个输出头归一化。训练直接等权平均四项，不额外校正有效词表的概率质量。
-
-生成遇到首个越界 ID 时，训练只用此前的有效前缀，并将这一轮标为未结束。多轮 Agent 跳过依赖被截去内容的后续轮次，独立分支仍可训练。
-
-Actor 与 rollout 异卡训练
--------------------------
-
-``qwen3.5-2b-async-opd-mc4-pg-fsdp2-sglang`` 使用 ``runner.execution_mode: separate_async`` 持续生成。示例将 FSDP Actor 放在 GPU 0，SGLang rollout server 放在 GPU 1，冻结的 Teacher 使用 GPU 2 和 3。异步 PG 可以用单个采样 token 或 MC-K。有限的 Student top-k 仅支持同步执行。
-
-同一 prompt 组内保留的回答全部完成 Teacher 评分后，整组进入训练队列。Actor 按完成顺序取满一批组并更新，同时 rollout 和 Teacher 可以处理后续组。设置 ``rollout.return_logprobs: true`` 和 ``algorithm.recompute_logprobs: false``。长回答可能跨越多次权重更新，每个候选保留生成它的 Student 在该位置的实际 logprob。
-
-``algorithm.staleness_threshold`` 将系统内尚未完成的组数限制为 ``(staleness_threshold + 1) * data.rollout_batch_size``。组从开始生成到 Teacher 打分、排队、训练，直到新权重发布，都占用名额。阈值设为 1 时最多容纳两批。若还需要按版本差丢弃过旧的组，可设置 ``agentloop.max_actor_accept_staleness``。默认情况下，已完成的旧组仍可用于训练。
+     - DeepSeek-R1-Distill-Qwen-1.5B ← 7B · AReaL-boba
+     - FSDP + vLLM · 6 张 GPU（0–3 Student，4–5 Teacher）
+   * - 同步 MC4（4 候选 PG）
+     - ``qwen3.5-2b-opd-mc4-pg-fsdp2-sglang``
+     - Qwen3.5-2B ← Qwen3.5-35B-A3B · DAPO-Math-17k
+     - FSDP2 + SGLang · 8 张 GPU（2–7 Student，0–1 Teacher）
+   * - 异步 MC4（4 候选 PG）
+     - ``qwen3.5-2b-async-opd-mc4-pg-fsdp2-sglang``
+     - Qwen3.5-2B ← Qwen3.5-35B-A3B · DAPO-Math-17k
+     - FSDP2 + SGLang · 4 张 GPU（0 Actor，1 Rollout，2–3 Teacher）
 
 安装与运行
 ----------
 
-从 RLinf 仓库根目录执行所选标签页的命令。系统依赖见 :doc:`安装指南 <../../../start/installation>`。MC4 使用带评分补丁的 SGLang ``0.5.12.post1``。安装脚本会应用补丁，手工安装后可执行 ``bash requirements/patches/apply_sglang.sh``。
+中国大陆用户在 ``install.sh`` 末尾追加 ``--use-mirror``，并在 ``hf download`` 前执行 ``export HF_ENDPOINT=https://hf-mirror.com``。预构建镜像见 `Docker Hub <https://hub.docker.com/r/rlinf/rlinf>`__。
+
+.. _opd-sglang-patch:
+
+多候选 MC-K（如 MC4）和 Student top-k 目标都依赖带逐位置评分补丁的 SGLang ``0.5.12.post1``。``requirements/install.sh`` 会自动打上补丁；手工安装后需运行 ``bash requirements/patches/apply_sglang.sh``。
 
 .. tab-set::
 
    .. tab-item:: 同步 FSDP（6 张 GPU）
 
-      Actor、rollout 和 reward 使用 GPU 0–3，Teacher 使用 GPU 4–5。
+      Actor、rollout 和 reward 使用 GPU 0–3，冻结的 Teacher 使用 GPU 4–5。
 
-      安装并激活训练环境。
+      **1. 安装环境**
 
       .. code-block:: bash
 
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
          bash requirements/install.sh agentic --engine vllm --venv .venv-opd-vllm
          source .venv-opd-vllm/bin/activate
 
-      下载模型和训练数据。
+      **2. 下载模型与数据**
+
+      下载 Student、Teacher 和 AReaL-boba 题目。``qwen2.5-1.5b-opd-fsdp.yaml`` 默认读取这些 ``./`` 路径，启动时无需额外覆盖路径参数：
 
       .. code-block:: bash
 
@@ -164,7 +89,9 @@ Actor 与 rollout 异卡训练
          hf download inclusionAI/AReaL-boba-Data AReaL-boba-106k.jsonl \
            --repo-type dataset --local-dir ./AReaL-boba-Data
 
-      启动训练。
+      **3. 启动训练**
+
+      使用数学推理启动脚本运行：
 
       .. code-block:: bash
 
@@ -172,38 +99,30 @@ Actor 与 rollout 异卡训练
 
    .. tab-item:: 同步 MC4（8 张 GPU）
 
-      Student 使用 GPU 2–7，Teacher 使用 GPU 0–1。
+      Actor、rollout 和 reward 使用 GPU 2–7，冻结的 Teacher 使用 GPU 0–1。
 
-      安装并激活训练环境。
+      **1. 安装环境**
 
       .. code-block:: bash
 
+         git clone https://github.com/RLinf/RLinf.git && cd RLinf
          bash requirements/install.sh agentic --engine sglang --venv .venv-opd-sglang
          source .venv-opd-sglang/bin/activate
 
-      下载模型和训练数据。
+      **2. 下载模型与数据**
+
+      下载 Student 和 Teacher 模型：
 
       .. code-block:: bash
 
          hf download Qwen/Qwen3.5-2B --local-dir ./Qwen3.5-2B
          hf download Qwen/Qwen3.5-35B-A3B --local-dir ./Qwen3.5-35B-A3B
 
-      将 DAPO 转为 JSONL，保留嵌套的 prompt 和参考答案。
+      .. include:: ../_dapo_prepare.rst
 
-      .. code-block:: bash
+      **3. 启动训练**
 
-         hf download BytedTsinghua-SIA/DAPO-Math-17k data/dapo-math-17k.parquet \
-           --repo-type dataset --local-dir ./DAPO-Math-17k
-         python - <<'PY' > DAPO-17K.jsonl
-         import json
-         import pyarrow.parquet as pq
-
-         for batch in pq.ParquetFile("DAPO-Math-17k/data/dapo-math-17k.parquet").iter_batches():
-             for row in batch.to_pylist():
-                 print(json.dumps(row, ensure_ascii=False))
-         PY
-
-      启动训练。
+      向数学推理启动脚本传入本地模型与数据路径：
 
       .. code-block:: bash
 
@@ -216,38 +135,19 @@ Actor 与 rollout 异卡训练
 
    .. tab-item:: 异步 MC4（4 张 GPU）
 
-      Actor 使用 GPU 0，rollout 使用 GPU 1，Teacher 使用 GPU 2–3。已有的 SGLang 环境和下载文件可以复用。
+      Actor 使用 GPU 0，SGLang rollout 使用 GPU 1，冻结的 Teacher 使用 GPU 2–3。
 
-      安装并激活训练环境。
+      **1. 复用环境与数据**
+
+      复用 **同步 MC4（8 张 GPU）** 标签页中的 ``.venv-opd-sglang``、``./Qwen3.5-2B``、``./Qwen3.5-35B-A3B`` 和 ``./DAPO-17K.jsonl``，先激活环境：
 
       .. code-block:: bash
 
-         bash requirements/install.sh agentic --engine sglang --venv .venv-opd-sglang
          source .venv-opd-sglang/bin/activate
 
-      下载模型和训练数据。
+      **2. 启动训练**
 
-      .. code-block:: bash
-
-         hf download Qwen/Qwen3.5-2B --local-dir ./Qwen3.5-2B
-         hf download Qwen/Qwen3.5-35B-A3B --local-dir ./Qwen3.5-35B-A3B
-
-      将 DAPO 转为 JSONL，保留嵌套的 prompt 和参考答案。
-
-      .. code-block:: bash
-
-         hf download BytedTsinghua-SIA/DAPO-Math-17k data/dapo-math-17k.parquet \
-           --repo-type dataset --local-dir ./DAPO-Math-17k
-         python - <<'PY' > DAPO-17K.jsonl
-         import json
-         import pyarrow.parquet as pq
-
-         for batch in pq.ParquetFile("DAPO-Math-17k/data/dapo-math-17k.parquet").iter_batches():
-             for row in batch.to_pylist():
-                 print(json.dumps(row, ensure_ascii=False))
-         PY
-
-      启动训练。
+      启动分离 GPU 的异步 MC4 训练：
 
       .. code-block:: bash
 
@@ -258,9 +158,125 @@ Actor 与 rollout 异卡训练
            distillation.teacher_models.default.model_path=./Qwen3.5-35B-A3B \
            'data.train_data_paths=[./DAPO-17K.jsonl]'
 
-启动后会先加载冻结的 Teacher，随后生成回答并更新 Actor。两个 MC4 配方的验证集均为空。
+.. _opd-eval:
+
+评测 Qwen3.5 MC4 Checkpoint
+~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+两个 MC4 预设默认未设置 ``data.val_data_paths``，且异步训练需要离线评测。用 ``examples/reasoning/export_qwen3_5_to_hf.py`` 导出 FSDP2 checkpoint，再用 ``examples/reasoning/run_eval_math.sh`` 在相同采样参数下评测基座与训练后模型。
+
+.. dropdown:: 导出并运行独立数学评测
+
+   ``eval_qwen3.5-2b-dapo`` 默认占用 GPU 0–3，每题采样 4 次（温度 1.0，种子 42），评测 ``./DAPO-17K.jsonl`` 的前 200 道题。先评测基座 Student：
+
+   .. code-block:: bash
+
+      bash examples/reasoning/run_eval_math.sh eval_qwen3.5-2b-dapo \
+        rollout.model.model_path=./Qwen3.5-2B \
+        'data.val_data_paths=[./DAPO-17K.jsonl]' \
+        runner.experiment_name=qwen3.5-2b-base
+
+   两个 MC4 配置均训练 160 步、每 40 步保存一次（第 40、80、120、160 步生成 ``full_weights.pt``）。将 ``EXPERIMENT_NAME`` 设为 ``qwen3.5-2b-opd-mc4-pg``\ （同步）或 ``qwen3.5-2b-async-opd-mc4-pg``\ （异步）后导出权重：
+
+   .. code-block:: bash
+
+      EXPERIMENT_NAME=qwen3.5-2b-opd-mc4-pg
+      OPD_STEP=160
+      python examples/reasoning/export_qwen3_5_to_hf.py \
+        --base-model ./Qwen3.5-2B \
+        --weights "./logs/${EXPERIMENT_NAME}/checkpoints/global_step_${OPD_STEP}/actor/model_state_dict/full_weights.pt" \
+        --output-dir "./${EXPERIMENT_NAME}-step${OPD_STEP}"
+
+   在相同验证集上评测导出后的模型：
+
+   .. code-block:: bash
+
+      bash examples/reasoning/run_eval_math.sh eval_qwen3.5-2b-dapo \
+        rollout.model.model_path="./${EXPERIMENT_NAME}-step${OPD_STEP}" \
+        'data.val_data_paths=[./DAPO-17K.jsonl]' \
+        runner.experiment_name="${EXPERIMENT_NAME}-step${OPD_STEP}"
+
+   评测汇总写入 ``./logs/math-eval/summary.json`` 和 ``./logs/math-eval/summary.csv``，逐题输出位于 ``./logs/math-eval/<experiment_name>/DAPO-17K.jsonl``。
+
+   要评测其他基准，把配置名换成 ``eval_qwen3.5-2b``\ （AIME2025）、``eval_qwen3.5-2b-aime2026`` 或 ``eval_qwen3.5-2b-math500``，并通过 ``data.val_data_paths`` 传入本地 Parquet 或 JSONL 数据文件。
+
+配置参考
+~~~~~~~~
+
+.. dropdown:: Teacher 设备 Placement 与兼容性（可选）
+
+   在 ``cluster.component_placement`` 中用 ``teacher_<model key>`` 为每个冻结 Teacher 预留独立 GPU。6 卡 FSDP 配方把 GPU 0–3 分给 Student 组件，把 GPU 4–5 分给一个 tensor parallel 大小为 2 的 Teacher 副本：
+
+   .. code-block:: yaml
+
+      cluster:
+        component_placement:
+          actor,rollout,reward: 0-3
+          teacher_default: 4-5
+      distillation:
+        enabled: true
+        teacher_models:
+          default:
+            model_path: ./DeepSeek-R1-Distill-Qwen-7B
+            num_replicas: 1
+            inference:
+              backend: vllm
+              tensor_parallel_size: 2
+              pipeline_parallel_size: 1
+              max_model_len: 32768
+
+   - **设备分配**：所需 GPU 数为 ``num_replicas × tensor_parallel_size × pipeline_parallel_size``，每个副本的 GPU 必须位于同一节点。Teacher 设备不能与 Student 组件重叠，需写明 rank 范围（不能用 ``all``）。如果配置了 ``cluster.auto_scheduler``，设为 ``false``。语法见 :doc:`Placement </rst_source/concepts/placement>`。
+   - **多 Teacher 路由**：在 ``distillation.teacher_models`` 下配置多个条目，通过 ``distillation.teacher_key`` 将样本路由到对应 Teacher。
+   - **Tokenizer 兼容性**：Teacher 和 Student 必须共享从 0 连续编号的完整 token-to-ID 映射。两者的模型输出头只要覆盖全部有效 ID 即可（允许更宽或带补齐），EOS 设置与聊天模板可以不同。Actor 和 rollout 使用 Student tokenizer，Teacher 的 ``max_model_len`` 至少比最长 prompt 加回答多容纳 1 个 token。
+
+.. dropdown:: 蒸馏目标、采样参数与联合 RL 训练（可选）
+
+   除单独标明前缀的参数外，以下目标字段均位于 ``distillation.distillation_loss`` 下。6 卡 FSDP 配方默认使用 ``loss_mode: forward_kl_topk`` 与 ``topk: 64``：
+
+   .. list-table:: 支持的目标
+      :header-rows: 1
+      :widths: 35 65
+
+      * - ``loss_mode``
+        - 配置要求
+      * - ``forward_kl_topk``、``forward_kl_topk_tail``
+        - 直接蒸馏（``use_policy_gradient: false``）。正数 ``topk`` 按 ``topk_source`` 选择 Teacher 或 Student 排名，``topk: -1`` 覆盖完整词表。
+      * - ``reverse_kl_topk``、``reverse_kl_topk_tail``
+        - 直接蒸馏（``use_policy_gradient: false``）。正数 ``topk`` 使用 Student 排名，``topk: -1`` 覆盖完整词表。
+      * - ``k1``\ （``kl``）
+        - 采样 token 目标，要求 ``use_policy_gradient: true``。
+      * - ``k2``\ （``mse``）、``k3``\ （``low_var_kl``）、``abs``
+        - 采样 token 目标，可直接优化，也可启用 policy gradient。
+
+   带 tail 的目标会纳入所选集合之外的概率质量。完整词表目标会占用较多主机内存与传输带宽，可通过 ``inference.max_payload_bytes`` 限制单次 Teacher 请求体积。reverse、tail 与完整词表目标要求 ``log_prob_min_clamp: null``。所有目标均使用 ``policy_loss_mode: vanilla``，输入限于文本。
+
+   开启 ``use_policy_gradient: true`` 后，在 ``algorithm.sampling_params``、rollout 以及 SGLang 单次请求采样配置中保持如下参数（``top_k: 0`` 同样关闭 top-k）：
+
+   .. code-block:: yaml
+
+      do_sample: true
+      temperature: 1.0
+      top_p: 1.0
+      top_k: -1
+      min_new_tokens: 0
+      repetition_penalty: 1.0
+
+   Policy-gradient 训练还需旧 Student 的 logprob：同步单样本训练至少开启 ``rollout.return_logprobs: true`` 或 ``algorithm.recompute_logprobs: true`` 之一（直接蒸馏的 FSDP 配方关闭了两项）。
+
+   要结合任务奖励联合训练，将 ``distillation.distillation_loss.use_task_rewards`` 设为 ``true``，并参考 :doc:`Qwen2.5 数学推理（PPO） <reasoning_ppo>` 与 :doc:`训练配置 </rst_source/reference/configuration>` 配置任务奖励、Advantage 和 PPO 参数。联合目标在任务 loss 上叠加 ``distillation_loss_coef`` 倍蒸馏 loss；开启 ``algorithm.use_valid_token_scale: true`` 后，entropy 与 reference-KL 正则项仍按任务有效 token 加权。
+
+.. dropdown:: 多候选 MC-K 与异步陈旧度调优（可选）
+
+   - **多候选 MC-K**：采样 token 的 policy-gradient 目标通过 ``distillation.distillation_loss.mc_k`` 控制每个位置的候选数（默认为 ``1``）。设 ``mc_k: 4``\ （MC4）时，SGLang 保留实际采样的 token 扩展上下文，并按 Student 有效词表分布有放回地再抽 3 个候选；Actor 对全部 ``mc_k`` 个候选等权平均。
+   - **分离 GPU 异步执行**：``qwen3.5-2b-async-opd-mc4-pg-fsdp2-sglang`` 通过 ``runner.execution_mode: separate_async`` 重叠 rollout、Teacher 打分与 Actor 更新。异步模式支持采样 token policy-gradient 目标（单样本或 MC-K），要求设置 ``rollout.return_logprobs: true`` 与 ``algorithm.recompute_logprobs: false``；直接 top-k 分布目标需在同步模式下运行。
+   - **陈旧度（staleness）控制**：``algorithm.staleness_threshold`` 将系统内未完成的 prompt 组数限制为 ``(staleness_threshold + 1) * data.rollout_batch_size``\ （阈值为 1 时最多容纳两批）。设置 ``agentloop.max_actor_accept_staleness`` 可丢弃权重版本差距超过上限的样本组。异步调优概念见 :doc:`异步 Agentic RL </rst_source/guides/async_agentic>`。
 
 可视化与结果
 ------------
 
-同步训练在 TensorBoard 中记录 ``actor/training/distillation/loss`` 和 ``actor/training/distillation/token_count``，异卡异步训练记录 ``train/distillation/loss`` 和 ``train/distillation/token_count``。两项指标分别表示蒸馏损失和参与训练的回答 token 数量。请在相同评测设置下，对比训练结果与初始 Student checkpoint 的验证集任务奖励；本示例不预设提升幅度。通用指标说明见 :doc:`训练指标 <../../../reference/metrics>`。
+在 TensorBoard 中查看蒸馏指标：同步 MC4 和异步 MC4 配方运行 ``tensorboard --logdir ./logs``，同步 FSDP 配方运行 ``tensorboard --logdir ../results``。
+
+- **同步配方**：关注 ``actor/training/distillation/loss`` 与 ``actor/training/distillation/token_count``。
+- **异步 MC4**：关注 ``train/distillation/loss`` 与 ``train/distillation/token_count``。
+
+正常训练时，``token_count`` 持续为正且蒸馏 loss 呈下降趋势。要对比基座与蒸馏后模型的准确率，按 :ref:`评测 Qwen3.5 MC4 Checkpoint <opd-eval>` 在相同验证集与采样配置下运行离线评测，并对比 ``./logs/math-eval/summary.json`` 中的 ``pass@1`` 和 ``pass@4``。通用指标说明见 :doc:`训练指标 </rst_source/reference/metrics>`。

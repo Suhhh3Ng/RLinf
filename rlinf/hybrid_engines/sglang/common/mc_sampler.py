@@ -37,6 +37,19 @@ class MCSampler(Sampler):
         token_ids_logprobs,
         positions,
     ):
+        if return_logprob:
+            if (
+                sampling_info.is_all_greedy
+                or sampling_info.need_top_p_sampling
+                or sampling_info.need_top_k_sampling
+                or sampling_info.need_min_p_sampling
+            ):
+                raise ValueError("MC-K requires untruncated categorical sampling")
+            temperatures = sampling_info.temperatures
+            if not torch.all(temperatures == 1.0):
+                raise ValueError(
+                    f"Expected MC-K sampling temperatures of 1.0, got {temperatures}"
+                )
         self._record_mc = return_logprob
         try:
             return super().forward(
@@ -66,13 +79,6 @@ class MCSampler(Sampler):
         sampling_info,
         batch_next_token_ids,
     ):
-        if (
-            sampling_info.is_all_greedy
-            or sampling_info.need_top_p_sampling
-            or sampling_info.need_top_k_sampling
-            or sampling_info.need_min_p_sampling
-        ):
-            raise ValueError("MC-K requires untruncated categorical sampling")
         logprobs = self._full_logprobs
         super()._attach_logprobs_to_output(
             logits_output,

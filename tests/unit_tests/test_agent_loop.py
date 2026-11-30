@@ -23,18 +23,21 @@ skip when those are absent.
 """
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
 from omegaconf import OmegaConf
 
-from rlinf.data.schema import DiscardedGroup
+from rlinf.data.schema import DiscardedGroup, DynamicRolloutResult
 from rlinf.workers.agent.agent_loop import (
     AgentLoopOutput,
     AgentLoopWorker,
     GroupDiscarded,
+    MultiAgentLoopOutput,
     MultiAgentLoopWorker,
+    ReasoningDistillationWorker,
 )
 
 
@@ -816,6 +819,119 @@ class TestGetRolloutResultVersions:
             self._get_rollout_result(
                 [[_single_turn_output(5, 5), _single_turn_output(None, None)]]
             )
+
+
+def test_reasoning_distillation_rewards_only_the_retained_prefix():
+    pytest.importorskip("word2number")
+    from rlinf.algorithms.distillation.config import build_distillation_plan
+    from rlinf.algorithms.rewards.math.math_verifier import verify
+    from rlinf.scheduler import Worker
+    from rlinf.workers.teacher.scoring import RolloutTeacherScorer
+
+    cfg = OmegaConf.create(
+        {
+            "runner": {"task_type": "reasoning", "execution_mode": "separate_async"},
+            "agentloop": {"print_outputs": False},
+            "algorithm": {
+                "recompute_logprobs": False,
+                "sampling_params": {"temperature": 1.0},
+            },
+            "rollout": {"model": {"model_path": "student", "trust_remote_code": False}},
+            "distillation": {
+                "enabled": True,
+                "teacher_models": {"default": {"model_path": "teacher"}},
+                "distillation_loss": {"use_task_rewards": True, "mc_k": 2},
+            },
+            "reward": {"reward_type": "math", "reward_min_val": 0, "reward_max_val": 5},
+        }
+    )
+    tokens = {2: "Working ", 3: r"\boxed{42}"}
+    tokenizer = SimpleNamespace(
+        decode=lambda ids, **kwargs: "".join(tokens.get(token, "") for token in ids)
+    )
+    with (
+        mock.patch.object(Worker, "__init__"),
+        mock.patch(
+            "rlinf.workers.agent.agent_loop.hf_tokenizer", return_value=tokenizer
+        ),
+    ):
+        worker = ReasoningDistillationWorker(cfg, placement=None)
+
+    scorer = object.__new__(RolloutTeacherScorer)
+    scorer.plan = build_distillation_plan(cfg)
+    scorer.tokenizer = tokenizer
+    scorer.vocab_size = 4
+    scorer.fingerprint = "tokenizer"
+    scorer.teacher_key = "default"
+    scorer.client = SimpleNamespace(
+        score=mock.AsyncMock(return_value=SimpleNamespace())
+    )
+    worker._teacher_scorer = scorer
+    response = [2, 4, 3]
+    mc_samples = [([token, 1], [-1.0, -2.0]) for token in response]
+    worker.generate_input_channel = _QueueChannel()
+    worker.generate_output_channel = _QueueChannel()
+    worker.generate_output_channel.put(
+        {
+            "output_ids": response,
+            "logprobs": [-1.0] * len(response),
+            "mc_samples": mc_samples,
+            "finish_reason": "stop",
+            "version_start": 0,
+            "version_end": 0,
+        }
+    )
+
+    with (
+        ThreadPoolExecutor(max_workers=1) as executor,
+        mock.patch.object(verify, "global_executor", executor),
+    ):
+        output = asyncio.run(worker._run_query_with_teacher([1], answer="42"))
+
+    (turn,) = output.single_turn_outputs
+    assert turn.reward_score == 0.0
+    assert turn.response_ids == [2]
+    assert turn.response_logprobs == [-1.0]
+    assert turn.response_mc_samples == mc_samples[:1]
+    assert turn.distillation_truncated is True
+    assert turn.is_end is False
+
+
+@pytest.mark.parametrize("agent", ["envscaler", "searchr1"])
+def test_pack_traj_batch_skips_nontraining_turn_indices(agent):
+    if agent == "envscaler":
+        from rlinf.agents.envscaler.agent_loop import EnvScalerAgentLoopWorker
+
+        worker_cls = EnvScalerAgentLoopWorker
+    else:
+        pytest.importorskip("word2number")
+        from rlinf.agents.searchr1.searchr1_agent_loop import Searchr1AgentLoopWorker
+
+        worker_cls = Searchr1AgentLoopWorker
+
+    worker = _make_group_worker(worker_cls)
+    worker.is_eval = False
+    task_results = [
+        MultiAgentLoopOutput(
+            [
+                AgentLoopOutput([1], [2], reward_score=0.0),
+                AgentLoopOutput([1, 2], [3], extra_fields={"not_training": True}),
+                AgentLoopOutput([1, 2, 3], [4], reward_score=0.0),
+            ]
+        )
+    ]
+    extra_fields = worker.gen_extra_fields(task_results, answer={})
+    result = worker.get_rollout_result(task_results, *extra_fields)
+    assert result.num_sequence == 2
+    assert len(result.extra_fields_train["idx_to_sub_traj"]) == result.num_sequence
+
+    batch = result.to_actor_batch()
+    merged = DynamicRolloutResult.merge_batches(
+        [batch, batch], group_size=result.group_size
+    )
+    packed = DynamicRolloutResult.pack_traj_batch({}, merged)
+    assert packed["idx_to_traj"] == [0, 1]
+    assert packed["extra:idx_to_sub_traj"].tolist() == [0, 0]
 
 
 class TestIdleStats:

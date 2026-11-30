@@ -534,6 +534,38 @@ class TestRelease:
 
     """Release of buffered groups."""
 
+    def test_async_opd_releases_next_batch_after_skip(self):
+        async def run():
+            cfg = _cfg(
+                rollout_batch_size=1, max_inflight_groups=2, max_buffered_groups=2
+            )
+            cfg.runner.execution_mode = "separate_async"
+            cfg.distillation = {
+                "enabled": True,
+                "teacher_models": {"x": {"model_path": "x"}},
+            }
+            buffer = RolloutBuffer(cfg, _ToyDataset())
+            buffer.set_loaded_versions({0: 4})
+            groups = []
+            for sample_idx in range(2):
+                group_id, version = buffer.issue_group(sample_idx, "math")
+                metadata = _ref_result(group_id, version)
+                buffer.record_result(None, metadata)
+                groups.append(metadata)
+
+            assert buffer.release_groups() == [(groups[0], None)]
+            admission = asyncio.create_task(buffer.wait_for_admission_slot())
+            await asyncio.sleep(0)
+            assert not admission.done()
+
+            buffer.finish_skipped_batch()
+            await asyncio.wait_for(admission, timeout=1)
+            assert buffer.min_loaded_version() == 4
+            assert buffer.can_release()
+            assert buffer.release_groups() == [(groups[1], None)]
+
+        asyncio.run(run())
+
     def test_release_takes_the_oldest_groups_in_order(self):
         """Released results come out in group-id order."""
         buffer = _BufferFixture.make(rollout_batch_size=3)

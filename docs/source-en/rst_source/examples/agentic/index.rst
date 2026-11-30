@@ -19,10 +19,10 @@ Choose a Track
    * - :doc:`Reasoning <math_reasoning/index>`
      - Moonlight-16B, Qwen2.5, Qwen3.5, Qwen3-VL (Megatron / FSDP + SGLang / vLLM)
      - GRPO, PPO, OPD (text & visual reasoning)
-     - :doc:`Moonlight-16B <math_reasoning/moonlight>`, :doc:`Qwen2.5 GRPO <math_reasoning/reasoning>`, :doc:`Qwen2.5 PPO <math_reasoning/reasoning_ppo>`, :doc:`LLM OPD <math_reasoning/opd>`, :doc:`Qwen3-VL Geo3K <qwen3_vl_geo3k>`
+     - :doc:`LLM OPD <math_reasoning/opd>`, :doc:`Moonlight-16B <math_reasoning/moonlight>`, :doc:`Qwen2.5 GRPO <math_reasoning/reasoning>`, :doc:`Qwen2.5 PPO <math_reasoning/reasoning_ppo>`, :doc:`Qwen3-VL Geo3K <qwen3_vl_geo3k>`
    * - :doc:`Agentic RL <agents/index>`
      - Agent Lightning, GLM-4.7-Flash, Qwen2.5, Qwen3 (1.7B / 4B / 8B)
-     - Multi-turn tools, MARL, online RL, MOPD
+     - Multi-turn tools, MARL, online RL, Multi-Teacher OPD
      - :doc:`AgentLightning <agentlightning_calc_x>`, :doc:`Coding Online RL <coding_online_rl>`, :doc:`EnvScaler <envscaler>`, :doc:`rStar2 <rstar2>`, :doc:`Search-R1 <searchr1/index>`, :doc:`WideSeek-R1 <wideseek_r1/index>`
    * - :doc:`Image & Video Generation <../video_models>`
      - SD3.5 Medium, Wan2.2 TI2V 5B (Diffusers)
@@ -34,6 +34,12 @@ Reasoning
 
 .. grid:: 1 2 2 4
    :gutter: 3
+
+   .. grid-item-card:: LLM On-Policy Distillation (OPD)
+      :link: math_reasoning/opd
+      :link-type: doc
+
+      Synchronous and asynchronous on-policy distillation from one or more frozen Teachers with FSDP / FSDP2 and vLLM / SGLang.
 
    .. grid-item-card:: Moonlight-16B (MoE GRPO)
       :link: math_reasoning/moonlight
@@ -58,12 +64,6 @@ Reasoning
       :link-type: doc
 
       Vision-language GRPO training on geometric reasoning (Geo3K) with FSDP and SGLang.
-
-   .. grid-item-card:: LLM On-Policy Distillation (OPD)
-      :link: math_reasoning/opd
-      :link-type: doc
-
-      Synchronous on-policy distillation from one or multiple frozen Teachers using FSDP or Megatron Actors.
 
 Agentic RL
 ----------

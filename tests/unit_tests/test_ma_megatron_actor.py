@@ -30,6 +30,38 @@ from omegaconf import OmegaConf
 from rlinf.data.schema.reasoning_results import DynamicRolloutResult
 
 
+def test_configure_teacher_uses_rollout_model_path(tmp_path):
+    pytest.importorskip("megatron.training")
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from transformers import GPT2Config, PreTrainedTokenizerFast
+
+    from rlinf.algorithms.distillation.config import DistillationPlan
+    from rlinf.workers.actor.ma_megatron_actor_worker import MAMegatronActor
+    from rlinf.workers.teacher.backend import TeacherModelInfo, tokenizer_vocab_mapping
+    from rlinf.workers.teacher.client import TeacherEndpoint
+
+    GPT2Config(vocab_size=8).save_pretrained(tmp_path)
+    actor = MAMegatronActor.__new__(MAMegatronActor)
+    actor.cfg = OmegaConf.create(
+        {"actor": {"model": {}}, "rollout": {"model": {"model_path": str(tmp_path)}}}
+    )
+    actor.tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=Tokenizer(WordLevel({"a": 0, "b": 1}))
+    )
+    actor.distillation_plan = DistillationPlan(enabled=True, topk=2)
+    fingerprint, size = tokenizer_vocab_mapping(actor.tokenizer, 8)
+    info = TeacherModelInfo("model", "tokenizer", 8, 32, fingerprint, size)
+    endpoints = [TeacherEndpoint("http://teacher", "math", info)]
+
+    actor.configure_teacher(endpoints, student_policy_version="step-1")
+
+    assert actor._distillation_head_size == 8
+    assert actor._distillation_vocab_size == 2
+    assert actor._teacher_endpoints == endpoints
+    assert actor._student_policy_version == "step-1"
+
+
 class TestExtractVersionedTrajectoryRecords:
     """The actor's record extraction from DynamicRolloutResult objects."""
 

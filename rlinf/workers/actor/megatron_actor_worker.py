@@ -157,19 +157,10 @@ class MegatronActor(MegatronWorker):
 
     def configure_teacher(self, endpoints, student_policy_version="0"):
         """Store immutable scoring endpoints for the synchronous update."""
-        from transformers import AutoConfig
-
         from rlinf.workers.teacher.backend import validate_student_vocab
+        from rlinf.workers.teacher.scoring import student_head_size
 
-        model_cfg = self.cfg.actor.model
-        self._distillation_head_size = (
-            AutoConfig.from_pretrained(
-                model_cfg.model_path,
-                trust_remote_code=model_cfg.get("trust_remote_code", False),
-            )
-            .get_text_config()
-            .vocab_size
-        )
+        self._distillation_head_size = student_head_size(self.cfg)
         _, self._distillation_vocab_size = validate_student_vocab(
             self.tokenizer,
             self._distillation_head_size,

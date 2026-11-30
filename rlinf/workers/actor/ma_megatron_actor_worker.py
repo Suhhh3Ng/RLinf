@@ -492,9 +492,10 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
         if self.distillation_plan.enabled:
             batch = self.prepare_distillation_targets(batch)
             if batch is None:
-                self.log_warning(
-                    "Skipping update: an Actor rank has no retained sequences"
-                )
+                with self.worker_timer("run_training"):
+                    self.log_warning(
+                        "Skipping update: an Actor rank has no retained sequences"
+                    )
                 return {"skipped_empty_batch": 1.0}, None
         fixed_ppo_targets = self.cfg.critic.get("use_critic_model", False)
         if self.distillation_plan.need_old_logprobs:
@@ -678,6 +679,14 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             compute_ref_logprobs: Whether to compute reference logprobs.
         """
         batch, results = self.get_step_batch(input_channel)
+        if (
+            self.distillation_plan.enabled
+            and self.prepare_distillation_targets(batch) is None
+        ):
+            with self.worker_timer():
+                for result in results:
+                    self.put_result(result, output_channel)
+            return
         self._load_weight_and_optimizer()
         with self.worker_timer():
             probabilities = self.inference_step(batch)

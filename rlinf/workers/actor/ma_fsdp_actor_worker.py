@@ -318,6 +318,14 @@ class MAFSDPActor(FSDPActor):
         """Compute real-length probabilities and retain the balanced group order."""
         assert not self.is_pipeline, "MAFSDPActor supports collocated inference."
         batch, results = self.get_step_batch(input_channel)
+        if (
+            self.distillation_plan.enabled
+            and self.prepare_distillation_targets(batch) is None
+        ):
+            with self.worker_timer():
+                for result in results:
+                    output_channel.put(result)
+            return
         self._load_weight_and_optimizer()
         self.model.eval()
         with self.worker_timer(), torch.no_grad():
@@ -569,9 +577,10 @@ class MAFSDPActor(FSDPActor):
         if self.distillation_plan.enabled:
             global_batch = self.prepare_distillation_targets(global_batch)
             if global_batch is None:
-                self.log_warning(
-                    "Skipping update: an Actor rank has no retained sequences"
-                )
+                with self.worker_timer():
+                    self.log_warning(
+                        "Skipping update: an Actor rank has no retained sequences"
+                    )
                 return {"skipped_empty_batch": 1.0}, None
         if self.distillation_plan.need_old_logprobs:
             assert (

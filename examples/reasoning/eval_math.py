@@ -17,15 +17,18 @@
 import asyncio
 import csv
 import fcntl
+import hashlib
 import json
 import math
 import os
 import random
 import re
-import tempfile
+import stat
 from dataclasses import dataclass, field
 from decimal import Decimal
 from pathlib import Path
+from typing import TextIO
+from uuid import uuid4
 
 import hydra
 import regex
@@ -265,7 +268,160 @@ class _EvaluationStats:
         }
 
 
-async def _evaluate(engine, tokenizer, cfg, rows, sampling, output, dp_size):
+def _fingerprint(value: object) -> str:
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _resolve_model_path(model_path: str) -> str:
+    local_path = Path(model_path).expanduser()
+    if local_path.exists():
+        return str(local_path.resolve())
+    from huggingface_hub import snapshot_download
+
+    return str(Path(snapshot_download(model_path)).resolve())
+
+
+def _resolved_dp_size(cfg: DictConfig, device_count: int) -> int | None:
+    placement = cfg.cluster.component_placement.rollout
+    if isinstance(placement, str) and placement.strip().lower() == "all":
+        if device_count < 1:
+            return None
+        _, dp_size = _rollout_layout(cfg, device_count)
+        return dp_size
+    ranks = parse_rank_config(placement, list(range(max(device_count, 1024))), "GPU")
+    tp = cfg.rollout.tensor_parallel_size
+    pp = cfg.rollout.pipeline_parallel_size
+    if not ranks or min(tp, pp) < 1 or len(ranks) % (tp * pp):
+        return None
+    return len(ranks) // (tp * pp)
+
+
+def _checkpoint_fingerprint(model_path: str) -> str:
+    path = Path(model_path)
+    if not path.exists():
+        raise FileNotFoundError(
+            f"Expected a resolved local model path, got {model_path}"
+        )
+    if not path.is_dir():
+        info = path.stat()
+        return _fingerprint(
+            [str(path), info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+        )
+    config = path / "config.json"
+    config_digest = (
+        hashlib.sha256(config.read_bytes()).hexdigest() if config.is_file() else None
+    )
+    manifest = []
+    for file in sorted(path.rglob("*")):
+        if (
+            file.suffix in {".safetensors", ".bin", ".pt", ".gguf", ".model", ".jinja"}
+            or file.name.endswith(("config.json", ".index.json", ".tiktoken"))
+            or file.name.startswith(("tokenizer", "vocab.", "merges.", "chat_template"))
+            or file.name in {"special_tokens_map.json", "added_tokens.json"}
+        ) and file.is_file():
+            info = file.stat()
+            manifest.append(
+                (
+                    file.relative_to(path).as_posix(),
+                    info.st_size,
+                    info.st_mtime_ns,
+                    info.st_ctime_ns,
+                )
+            )
+    return _fingerprint([str(path), config_digest, manifest])
+
+
+def _evaluation_fingerprints(
+    cfg: DictConfig, model_path: str, dp_size: int | None = None
+) -> dict[str, str]:
+    data_keys = (
+        "dataset_name",
+        "prompt_key",
+        "answer_key",
+        "prompt_suffix",
+        "apply_chat_template",
+        "apply_chat_template_kwargs",
+        "max_prompt_length",
+        "filter_prompt_by_length",
+        "data_size",
+        "validation_shuffle",
+        "seed",
+        "val_rollout_batch_size",
+    )
+    data = OmegaConf.to_container(cfg.data, resolve=True)
+    placement = cfg.cluster.component_placement.rollout
+    if OmegaConf.is_config(placement):
+        placement = OmegaConf.to_container(placement, resolve=True)
+    config = {
+        "data": {key: data[key] for key in data_keys},
+        "group_size": cfg.algorithm.group_size,
+        "sampling_params": OmegaConf.to_container(
+            cfg.algorithm.sampling_params, resolve=True
+        ),
+        "rollout_seed": cfg.rollout.seed,
+        "rollout_placement": placement,
+        "dp_size": dp_size,
+        "tensor_parallel_size": cfg.rollout.tensor_parallel_size,
+        "pipeline_parallel_size": cfg.rollout.pipeline_parallel_size,
+        "precision": cfg.rollout.model.precision,
+        "max_model_len": cfg.rollout.max_model_len,
+        "seq_length": cfg.runner.seq_length,
+    }
+    return {
+        "checkpoint_fingerprint": _checkpoint_fingerprint(model_path),
+        "eval_config_fingerprint": _fingerprint(config),
+    }
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _open_pending(target: Path, *, newline: str | None = None) -> tuple[Path, TextIO]:
+    pending = target.with_name(f".{target.name}.{uuid4().hex}.tmp")
+    fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)
+    return pending, os.fdopen(fd, "w", encoding="utf-8", newline=newline)
+
+
+def _apply_publish_mode(pending: Path, target: Path) -> None:
+    if target.exists():
+        os.chmod(pending, stat.S_IMODE(target.stat().st_mode))
+
+
+def _publish_evaluation(
+    pending: Path, output: Path, run_dir: Path, fingerprints: dict[str, str]
+) -> None:
+    meta = output.with_suffix(".meta.json")
+    metadata = {**fingerprints, "jsonl_sha256": _file_sha256(pending)}
+    # Keep concurrent evaluations from replacing the winning JSONL's metadata.
+    with (run_dir / ".summary.lock").open("a", encoding="utf-8") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if output.exists():
+            raise FileExistsError(f"Evaluation already exists at {output}")
+        pending_meta, stream = _open_pending(meta)
+        try:
+            with stream:
+                json.dump(metadata, stream)
+                stream.write("\n")
+            _apply_publish_mode(pending_meta, meta)
+            pending_meta.replace(meta)
+            try:
+                os.link(pending, output)
+            except OSError:
+                meta.unlink(missing_ok=True)
+                raise
+        finally:
+            pending_meta.unlink(missing_ok=True)
+
+
+async def _evaluate(
+    engine, tokenizer, cfg, rows, sampling, output, dp_size, fingerprints
+):
     benchmark = cfg.data.dataset_name
     _require_benchmark_dependencies(benchmark)
     questions, batch_size = _evaluation_questions(rows, tokenizer, cfg)
@@ -276,15 +432,7 @@ async def _evaluate(engine, tokenizer, cfg, rows, sampling, output, dp_size):
     stats = _EvaluationStats()
     if output.exists():
         raise FileExistsError(f"Evaluation already exists at {output}")
-    stream = tempfile.NamedTemporaryFile(
-        mode="w",
-        encoding="utf-8",
-        dir=output.parent,
-        prefix=f".{output.name}.",
-        suffix=".tmp",
-        delete=False,
-    )
-    pending = Path(stream.name)
+    pending, stream = _open_pending(output)
     try:
         for start in range(0, len(questions), batch_size):
             batch = questions[start : start + batch_size]
@@ -354,7 +502,7 @@ async def _evaluate(engine, tokenizer, cfg, rows, sampling, output, dp_size):
             stream.flush()
         metrics = stats.metrics(benchmark, group_size)
         stream.close()
-        os.link(pending, output)
+        _publish_evaluation(pending, output, Path(cfg.runner.output_dir), fingerprints)
         return metrics
     finally:
         try:
@@ -398,17 +546,9 @@ def _write_summary(run_dir: Path, metrics: dict, *, recovering: bool = False) ->
         csv_rows.update(json_rows)
         for suffix, rows in (("json", json_rows), ("csv", csv_rows)):
             output = run_dir / f"summary.{suffix}"
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                newline="",
-                encoding="utf-8",
-                dir=run_dir,
-                prefix=f".{output.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as stream:
-                pending = Path(stream.name)
-                try:
+            pending, stream = _open_pending(output, newline="")
+            try:
+                with stream:
                     if suffix == "json":
                         json.dump(
                             list(rows.values()), stream, ensure_ascii=False, indent=2
@@ -420,22 +560,68 @@ def _write_summary(run_dir: Path, metrics: dict, *, recovering: bool = False) ->
                         )
                         writer.writeheader()
                         writer.writerows(rows.values())
-                    stream.close()
-                    pending.replace(output)
-                finally:
-                    pending.unlink(missing_ok=True)
+                _apply_publish_mode(pending, output)
+                pending.replace(output)
+            finally:
+                pending.unlink(missing_ok=True)
 
 
-def _recover_metrics(output, cfg, questions):
+def _verify_recovery(
+    output: Path, cfg: DictConfig, fingerprints: dict[str, str]
+) -> str | None:
+    meta = output.with_suffix(".meta.json")
+    try:
+        published = json.loads(meta.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        if cfg.runner.get("allow_legacy_recovery", False):
+            return None
+        raise ValueError(
+            f"Cannot recover evaluation from {output}: missing metadata at {meta}. "
+            "Set +runner.allow_legacy_recovery=true to recover a legacy JSONL."
+        ) from None
+    except ValueError as error:
+        raise ValueError(
+            f"Cannot recover evaluation from {output}: invalid metadata at {meta}"
+        ) from error
+    if not isinstance(published, dict):
+        raise ValueError(
+            f"Cannot recover evaluation from {output}: expected a JSON object in {meta}"
+        )
+    changed = [
+        label
+        for key, label in (
+            ("checkpoint_fingerprint", "checkpoint"),
+            ("eval_config_fingerprint", "evaluation config"),
+        )
+        if published.get(key) != fingerprints[key]
+    ]
+    if changed:
+        raise ValueError(
+            f"Cannot recover evaluation from {output}: "
+            f"{' and '.join(changed)} fingerprint mismatch"
+        )
+    expected_sha256 = published.get("jsonl_sha256")
+    if not isinstance(expected_sha256, str):
+        raise ValueError(
+            f"Cannot recover evaluation from {output}: missing JSONL SHA-256 in {meta}"
+        )
+    return expected_sha256
+
+
+def _recover_metrics(
+    output: Path, cfg: DictConfig, questions, expected_sha256: str | None = None
+):
     stats = _EvaluationStats()
     group_size = cfg.algorithm.group_size
     count = 0
+    digest = hashlib.sha256()
     try:
-        with output.open(encoding="utf-8") as stream:
-            for index, (line, (question, ids)) in enumerate(
+        with output.open("rb") as stream:
+            for index, (raw_line, (question, ids)) in enumerate(
                 zip(stream, questions, strict=True)
             ):
-                row = json.loads(line)
+                digest.update(raw_line)
+                row = json.loads(raw_line.decode("utf-8"))
                 samples = row["samples"]
                 if (
                     row["index"] != index
@@ -456,11 +642,15 @@ def _recover_metrics(output, cfg, questions):
                     raise ValueError(f"question {index} does not match this evaluation")
                 stats.add(len(ids), samples)
                 count += 1
-    except (KeyError, TypeError, ValueError) as error:
+    except (KeyError, TypeError, UnicodeDecodeError, ValueError) as error:
         raise ValueError(
             f"Cannot recover evaluation from {output}: expected {len(questions)} "
             f"complete questions with {group_size} samples, validated {count}: {error}"
         ) from error
+    if expected_sha256 is not None and digest.hexdigest() != expected_sha256:
+        raise ValueError(
+            f"Cannot recover evaluation from {output}: JSONL SHA-256 mismatch"
+        )
     return stats.metrics(cfg.data.dataset_name, group_size)
 
 
@@ -500,7 +690,8 @@ def main(cfg: DictConfig) -> None:
     run_dir = Path(cfg.runner.output_dir)
     model_name = cfg.runner.experiment_name or Path(rollout.model.model_path).name
     output = run_dir / model_name / f"{cfg.data.dataset_name}.jsonl"
-    if output.exists():
+    recovering = output.exists()
+    if recovering:
         json_rows, csv_rows = _read_summaries(run_dir)
         key = (model_name, cfg.data.dataset_name)
         if key in json_rows and key in csv_rows:
@@ -508,16 +699,29 @@ def main(cfg: DictConfig) -> None:
                 f"Evaluation for {model_name} {key[1]} already exists"
             )
 
+    platform = Worker.torch_platform
+    device_count = platform.device_count() if platform else 0
+    model_path = _resolve_model_path(rollout.model.model_path)
+    fingerprints = _evaluation_fingerprints(
+        cfg, model_path, dp_size=_resolved_dp_size(cfg, device_count)
+    )
+    expected_sha256 = (
+        _verify_recovery(output, cfg, fingerprints) if recovering else None
+    )
+
     from rlinf.models.tokenization.hf import hf_tokenizer
 
     rows = _load_questions(cfg.data)
     tokenizer = hf_tokenizer(
-        rollout.model.model_path,
+        model_path,
         trust_remote_code=rollout.model.get("trust_remote_code", True),
     )
-    if output.exists():
+    if recovering:
         questions, _ = _evaluation_questions(rows, tokenizer, cfg)
-        metrics = {"model": model_name, **_recover_metrics(output, cfg, questions)}
+        metrics = {
+            "model": model_name,
+            **_recover_metrics(output, cfg, questions, expected_sha256=expected_sha256),
+        }
         _write_summary(run_dir, metrics, recovering=True)
         get_logger().info(f"Recovered evaluation summaries from {output}")
         return
@@ -527,10 +731,7 @@ def main(cfg: DictConfig) -> None:
     from rlinf.utils.metric_logger import MetricLogger
     from rlinf.workers.rollout.sglang.sglang_worker import SGLangWorker
 
-    platform = Worker.torch_platform
-    first_gpu, dp_size = _rollout_layout(
-        cfg, platform.device_count() if platform else 0
-    )
+    first_gpu, dp_size = _rollout_layout(cfg, device_count)
     get_logger().info(
         f"Local SGLang rollout starts at visible GPU {first_gpu}: DP={dp_size}, TP={rollout.tensor_parallel_size}, PP={rollout.pipeline_parallel_size}"
     )
@@ -552,7 +753,7 @@ def main(cfg: DictConfig) -> None:
 
     output.parent.mkdir(parents=True, exist_ok=True)
     with Engine(
-        model_path=rollout.model.model_path,
+        model_path=model_path,
         skip_tokenizer_init=not sampling["stop"],
         dtype=str(torch_dtype_from_precision(rollout.model.precision)).removeprefix(
             "torch."
@@ -583,6 +784,7 @@ def main(cfg: DictConfig) -> None:
                 sampling,
                 output,
                 dp_size,
+                fingerprints,
             )
         )
     metrics = {"model": model_name, **metrics}

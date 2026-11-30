@@ -14,7 +14,10 @@
 
 import asyncio
 import csv
+import hashlib
 import json
+import os
+import stat
 import sys
 from pathlib import Path
 
@@ -23,9 +26,11 @@ import pytest
 from examples.reasoning.eval_math import (
     _decode_math_response,
     _evaluate,
+    _evaluation_fingerprints,
     _grade,
     _has_boxed_answer,
     _load_questions,
+    _resolved_dp_size,
     _rollout_layout,
     _score,
     _write_summary,
@@ -79,7 +84,7 @@ def test_math500_missing_dependency_fails_before_engine(monkeypatch):
     with pytest.raises(ImportError, match="uv pip install math-verify"):
         main.__wrapped__(cfg)
     with pytest.raises(ImportError, match="uv pip install math-verify"):
-        asyncio.run(_evaluate(None, None, cfg, [], {}, None, 1))
+        asyncio.run(_evaluate(None, None, cfg, [], {}, None, 1, {}))
     assert _score(r"\boxed{7}", "7", "AIME2026")
     assert _grade("Answer: -1", "-1", "DAPO-17K") == (True, True)
 
@@ -112,7 +117,8 @@ def test_math_final_answer_format():
     assert not _has_boxed_answer(r"\boxed{2} then \boxed{3")
 
 
-def test_grouped_eval_keeps_tail_and_scores_per_question(tmp_path, monkeypatch):
+@pytest.fixture
+def grouped_evaluation(tmp_path, monkeypatch):
     import pyarrow as pa
     import pyarrow.parquet as pq
     from omegaconf import OmegaConf
@@ -154,33 +160,49 @@ def test_grouped_eval_keeps_tail_and_scores_per_question(tmp_path, monkeypatch):
                 for i, answer in enumerate(answers)
             ]
 
-    cfg = OmegaConf.create(
-        {
-            "data": {
-                "val_data_paths": [str(path / "test.parquet")],
-                "dataset_name": "AIME2026",
-                "val_rollout_batch_size": 2,
-                "prompt_key": "problem",
-                "prompt_suffix": "",
-                "answer_key": "answer",
-                "data_size": -1,
-                "validation_shuffle": False,
-                "apply_chat_template": True,
-                "apply_chat_template_kwargs": {},
-                "filter_prompt_by_length": False,
-                "max_prompt_length": 2048,
-            },
-            "algorithm": {"group_size": 4},
-            "runner": {"experiment_name": "test", "max_steps": -1},
-            "rollout": {"print_outputs": False},
-        }
+    checkpoint = tmp_path / "hf"
+    checkpoint.mkdir()
+    (checkpoint / "config.json").write_text("{}", encoding="utf-8")
+    (checkpoint / "model.safetensors").write_bytes(b"weights")
+    config_dir = Path(__file__).resolve().parents[2] / "examples/reasoning/config/math"
+    cfg = OmegaConf.load(config_dir / "eval_qwen3.5-2b.yaml")
+    cfg.data.dataset_name = "AIME2026"
+    cfg.data.val_data_paths = [str(path / "test.parquet")]
+    cfg.data.val_rollout_batch_size = 2
+    cfg.data.prompt_suffix = ""
+    cfg.data.apply_chat_template_kwargs = {}
+    cfg.runner.experiment_name = "base"
+    cfg.runner.output_dir = str(tmp_path)
+    cfg.rollout.model.model_path = str(checkpoint.resolve())
+    OmegaConf.set_struct(cfg, True)
+    output = tmp_path / "base" / "AIME2026.jsonl"
+    output.parent.mkdir()
+    monkeypatch.setattr(
+        "rlinf.models.tokenization.hf.hf_tokenizer", lambda *args, **kwargs: tokenizer
     )
-    output = tmp_path / "scores.jsonl"
-    metrics = asyncio.run(
-        _evaluate(
-            Engine(), tokenizer, cfg, _load_questions(cfg.data), {}, output, dp_size=2
+    umask = os.umask(0o022)
+    try:
+        metrics = asyncio.run(
+            _evaluate(
+                Engine(),
+                tokenizer,
+                cfg,
+                _load_questions(cfg.data),
+                {},
+                output,
+                dp_size=2,
+                fingerprints=_evaluation_fingerprints(
+                    cfg, cfg.rollout.model.model_path, _resolved_dp_size(cfg, 0)
+                ),
+            )
         )
-    )
+    finally:
+        os.umask(umask)
+    return cfg, output, metrics
+
+
+def test_grouped_eval_keeps_tail_and_scores_per_question(tmp_path, grouped_evaluation):
+    cfg, output, metrics = grouped_evaluation
     records = [json.loads(line) for line in output.read_text().splitlines()]
     assert [sum(sample["correct"] for sample in row["samples"]) for row in records] == [
         0,
@@ -207,22 +229,6 @@ def test_grouped_eval_keeps_tail_and_scores_per_question(tmp_path, monkeypatch):
     with (tmp_path / "summary.csv").open() as stream:
         assert [row["model"] for row in csv.DictReader(stream)] == ["base", "step160"]
 
-    cfg.runner.update(
-        {
-            "task_type": "reasoning_eval",
-            "experiment_name": "base",
-            "output_dir": str(tmp_path),
-        }
-    )
-    cfg.rollout.rollout_backend = "sglang"
-    cfg.rollout.model = {"model_path": "unused"}
-    cfg.algorithm.sampling_params = {"do_sample": True}
-    published = tmp_path / "base" / "AIME2026.jsonl"
-    published.parent.mkdir()
-    output.rename(published)
-    monkeypatch.setattr(
-        "rlinf.models.tokenization.hf.hf_tokenizer", lambda *args, **kwargs: tokenizer
-    )
     for missing in (("json", "csv"), ("csv",), ("json",)):
         for summary in summaries:
             _write_summary(tmp_path, summary)
@@ -246,10 +252,145 @@ def test_grouped_eval_keeps_tail_and_scores_per_question(tmp_path, monkeypatch):
         with pytest.raises(FileExistsError):
             main.__wrapped__(cfg)
     (tmp_path / "summary.json").unlink()
-    published.write_text(json.dumps(records[0]) + "\n", encoding="utf-8")
+    truncated = (json.dumps(records[0]) + "\n").encode("utf-8")
+    output.write_bytes(truncated)
+    meta = output.with_suffix(".meta.json")
+    published = json.loads(meta.read_text(encoding="utf-8"))
+    published["jsonl_sha256"] = hashlib.sha256(truncated).hexdigest()
+    meta.write_text(json.dumps(published), encoding="utf-8")
     with pytest.raises(ValueError, match="expected 3 complete questions"):
         main.__wrapped__(cfg)
-    assert json.loads(published.read_text()) == records[0]
+    assert json.loads(output.read_text()) == records[0]
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("checkpoint", None),
+        ("algorithm.sampling_params.temperature", 0.5),
+        ("data.prompt_suffix", "?"),
+        ("data.val_rollout_batch_size", 3),
+        ("rollout.tensor_parallel_size", 2),
+        ("rollout.pipeline_parallel_size", 2),
+        ("cluster.component_placement.rollout", "0-1"),
+    ],
+)
+def test_recovery_rejects_mismatched_fingerprints(
+    tmp_path, grouped_evaluation, field, value
+):
+    from omegaconf import OmegaConf
+
+    cfg, _, _ = grouped_evaluation
+    if field == "checkpoint":
+        weights = Path(cfg.rollout.model.model_path) / "model.safetensors"
+        previous = weights.stat()
+        weights.write_bytes(b"updated")
+        os.utime(
+            weights, ns=(previous.st_atime_ns, previous.st_mtime_ns + 1_000_000_000)
+        )
+        error = "checkpoint fingerprint mismatch"
+    else:
+        OmegaConf.update(cfg, field, value)
+        error = "evaluation config fingerprint mismatch"
+    with pytest.raises(ValueError, match=error):
+        main.__wrapped__(cfg)
+    assert not (tmp_path / "summary.json").exists()
+    assert not (tmp_path / "summary.csv").exists()
+
+
+def test_recovery_rejects_replaced_jsonl(tmp_path, grouped_evaluation):
+    cfg, output, _ = grouped_evaluation
+    original = output.read_bytes()
+    replacement = original.replace(b'"correct": false', b'"correct": true', 1)
+    assert replacement != original
+    output.write_bytes(replacement)
+
+    with pytest.raises(ValueError, match="JSONL SHA-256 mismatch"):
+        main.__wrapped__(cfg)
+    assert not (tmp_path / "summary.json").exists()
+    assert not (tmp_path / "summary.csv").exists()
+
+
+def test_recovery_resolves_hub_snapshot_and_all_gpu_dp_size(
+    tmp_path, grouped_evaluation, monkeypatch
+):
+    from types import SimpleNamespace
+
+    cfg, output, _ = grouped_evaluation
+    snap_a = Path(cfg.rollout.model.model_path)
+    snap_b = tmp_path / "hf_rev2"
+    snap_b.mkdir()
+    (snap_b / "config.json").write_text('{"rev": 2}', encoding="utf-8")
+    (snap_b / "model.safetensors").write_bytes(b"weights2")
+
+    # Hub repo ID must resolve to an immutable snapshot, rejecting revision drift.
+    cfg.rollout.model.model_path = "org/fake-model"
+    monkeypatch.setattr("huggingface_hub.snapshot_download", lambda _: str(snap_b))
+    with pytest.raises(ValueError, match="checkpoint fingerprint mismatch"):
+        main.__wrapped__(cfg)
+
+    # rollout=all (case-insensitive) must fingerprint the resolved replica count (dp_size).
+    cfg.rollout.model.model_path = str(snap_a)
+    cfg.cluster.component_placement.rollout = "ALL"
+    meta = output.with_suffix(".meta.json")
+    published = json.loads(meta.read_text(encoding="utf-8"))
+    published.update(_evaluation_fingerprints(cfg, str(snap_a), dp_size=4))
+    meta.write_text(json.dumps(published), encoding="utf-8")
+
+    monkeypatch.setattr(
+        "examples.reasoning.eval_math.Worker.torch_platform",
+        SimpleNamespace(device_count=lambda: 2),
+    )
+    with pytest.raises(ValueError, match="evaluation config fingerprint mismatch"):
+        main.__wrapped__(cfg)
+
+
+def test_recovery_requires_opt_in_for_legacy_jsonl(tmp_path, grouped_evaluation):
+    from omegaconf import OmegaConf
+
+    cfg, output, metrics = grouped_evaluation
+    output.with_suffix(".meta.json").unlink()
+    with pytest.raises(ValueError, match="missing metadata"):
+        main.__wrapped__(cfg)
+    assert not (tmp_path / "summary.json").exists()
+    assert not (tmp_path / "summary.csv").exists()
+
+    OmegaConf.update(cfg, "runner.allow_legacy_recovery", True, force_add=True)
+    main.__wrapped__(cfg)
+    assert json.loads((tmp_path / "summary.json").read_text()) == [
+        {"model": "base", **metrics}
+    ]
+
+
+def test_publish_uses_umask_and_preserves_summary_mode(
+    tmp_path, grouped_evaluation, monkeypatch
+):
+    _, output, metrics = grouped_evaluation
+    summary_json = tmp_path / "summary.json"
+    summary_csv = tmp_path / "summary.csv"
+    summary = {"model": "base", **metrics}
+    umask = os.umask(0o022)
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(
+                os, "umask", lambda _: pytest.fail("Unexpected os.umask call")
+            )
+            _write_summary(tmp_path, summary)
+        for file in (
+            output,
+            output.with_suffix(".meta.json"),
+            summary_json,
+            summary_csv,
+        ):
+            assert stat.S_IMODE(file.stat().st_mode) == 0o644
+
+        for file in (summary_json, summary_csv):
+            file.chmod(0o640)
+        _write_summary(tmp_path, summary)
+        for file in (summary_json, summary_csv):
+            assert stat.S_IMODE(file.stat().st_mode) == 0o640
+    finally:
+        os.umask(umask)
 
 
 def test_jsonl_publish_cleans_up_and_never_overwrites(tmp_path, monkeypatch):
@@ -267,7 +408,7 @@ def test_jsonl_publish_cleans_up_and_never_overwrites(tmp_path, monkeypatch):
                 "max_prompt_length": 16,
             },
             "algorithm": {"group_size": 1},
-            "runner": {"max_steps": -1},
+            "runner": {"max_steps": -1, "output_dir": str(tmp_path)},
             "rollout": {"print_outputs": False},
         }
     )
@@ -307,17 +448,25 @@ def test_jsonl_publish_cleans_up_and_never_overwrites(tmp_path, monkeypatch):
                 ]
 
         engine = Engine()
-        result = tmp_path / "scores.jsonl"
+        output_dir = tmp_path / "model"
+        output_dir.mkdir()
+        result = output_dir / "scores.jsonl"
+        meta = result.with_suffix(".meta.json")
         rows = [{"problem": "A", "answer": 7}, {"problem": "B", "answer": 7}]
 
-        async def evaluate():
-            return await _evaluate(engine, Tokenizer(), cfg, rows, {}, result, 1)
+        def fingerprints(label):
+            return {"checkpoint_fingerprint": label, "eval_config_fingerprint": label}
+
+        async def evaluate(label="first"):
+            return await _evaluate(
+                engine, Tokenizer(), cfg, rows, {}, result, 1, fingerprints(label)
+            )
 
         gate.set()
         engine.finish = "abort"
         with pytest.raises(RuntimeError, match="aborted"):
             await evaluate()
-        assert not list(tmp_path.iterdir())
+        assert not list(output_dir.iterdir())
 
         engine.finish = "stop"
         with monkeypatch.context() as patch:
@@ -328,18 +477,28 @@ def test_jsonl_publish_cleans_up_and_never_overwrites(tmp_path, monkeypatch):
             patch.setattr("examples.reasoning.eval_math.os.link", reject_link)
             with pytest.raises(OSError, match="hard links unavailable"):
                 await evaluate()
-        assert not list(tmp_path.iterdir())
+        assert not list(output_dir.iterdir())
 
         waiting = 0
         gate.clear()
-        results = await asyncio.gather(evaluate(), evaluate(), return_exceptions=True)
+        results = await asyncio.gather(
+            evaluate("first"), evaluate("second"), return_exceptions=True
+        )
         assert sum(isinstance(value, FileExistsError) for value in results) == 1
-        (metrics,) = [value for value in results if isinstance(value, dict)]
+        ((winner, metrics),) = [
+            (label, value)
+            for label, value in zip(("first", "second"), results, strict=True)
+            if isinstance(value, dict)
+        ]
         assert metrics["questions"] == 2
+        assert json.loads(meta.read_text()) == {
+            **fingerprints(winner),
+            "jsonl_sha256": hashlib.sha256(result.read_bytes()).hexdigest(),
+        }
         assert [
             json.loads(line)["index"] for line in result.read_text().splitlines()
         ] == [0, 1]
-        assert list(tmp_path.iterdir()) == [result]
+        assert set(output_dir.iterdir()) == {result, meta}
         original = result.read_bytes()
         with pytest.raises(FileExistsError):
             await evaluate()

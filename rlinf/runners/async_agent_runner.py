@@ -457,11 +457,9 @@ class AsyncAgentRunner(AgentRunner):
 
                     actor_rollout_metrics = metrics[0][0]
                     actor_training_metrics = metrics[0][1]
-                    if actor_training_metrics is None:
-                        raise RuntimeError(
-                            "Async actor returned an empty training batch without an update"
-                        )
-                    self.global_steps += 1
+                    skipped_batch = actor_training_metrics is None
+                    if not skipped_batch:
+                        self.global_steps += 1
 
                     # Agent loop idle time since the last step, sampled while
                     # the sync has not yet replaced any rollout weights.
@@ -471,18 +469,21 @@ class AsyncAgentRunner(AgentRunner):
                         for idle_seconds, window_seconds in idle_stats_list
                         if window_seconds > 0
                     ]
-                    with self.timer("sync_weights"):
-                        num_inflight = self.agent_loop.num_inflight_groups().wait()
-                        # The buffer is a single-worker group; wait() returns
-                        # one result per worker.
-                        buffer_metrics = self.rollout_buffer.get_metrics().wait()[0]
-                        self._sync_weights_for_instances(
-                            version=self.global_steps,
-                        )
-                        self.rollout_buffer.set_loaded_versions(
-                            self._rollout_loaded_versions
-                        ).wait()
-                        self._push_loaded_versions_to_session_servers()
+                    num_inflight = self.agent_loop.num_inflight_groups().wait()
+                    # The buffer is a single-worker group; wait() returns
+                    # one result per worker.
+                    buffer_metrics = self.rollout_buffer.get_metrics().wait()[0]
+                    if not skipped_batch:
+                        with self.timer("sync_weights"):
+                            self._sync_weights_for_instances(
+                                version=self.global_steps,
+                            )
+                            self.rollout_buffer.set_loaded_versions(
+                                self._rollout_loaded_versions
+                            ).wait()
+                            self._push_loaded_versions_to_session_servers()
+                    else:
+                        self.rollout_buffer.finish_skipped_batch().wait()
                     # Called every step: the session server expires its
                     # discard records on this call, and its metrics join
                     # the step's rollout metrics. Every server-side value
@@ -514,16 +515,24 @@ class AsyncAgentRunner(AgentRunner):
                             ] = forward_time_total_s / forward_count
 
                     run_time_exceeded = self.run_timer.is_finished()
-                    _, save_model, is_train_end = check_progress(
-                        self.global_steps,
-                        self.max_steps,
-                        self.cfg.runner.val_check_interval,
-                        self.cfg.runner.save_interval,
-                        1.0,
-                        run_time_exceeded=run_time_exceeded,
-                    )
+                    if not skipped_batch:
+                        _, save_model, is_train_end = check_progress(
+                            self.global_steps,
+                            self.max_steps,
+                            self.cfg.runner.val_check_interval,
+                            self.cfg.runner.save_interval,
+                            1.0,
+                            run_time_exceeded=run_time_exceeded,
+                        )
 
-                    if save_model:
+                        if save_model:
+                            self._save_checkpoint()
+                    elif (
+                        run_time_exceeded
+                        and self.global_steps > 0
+                        and self.cfg.runner.save_interval > 0
+                        and self.global_steps % self.cfg.runner.save_interval != 0
+                    ):
                         self._save_checkpoint()
 
                 time_metrics = self.timer.consume_durations()
@@ -532,9 +541,8 @@ class AsyncAgentRunner(AgentRunner):
                 # the actor spent waiting for rollout data. The synchronous
                 # runner's time/rollout has no source here.
                 time_metrics["wait_data"] = actor_wait_time - time_metrics["training"]
-                logging_steps = (
-                    self.global_steps - 1
-                ) * self.cfg.algorithm.n_minibatches
+                step = self.global_steps if skipped_batch else self.global_steps - 1
+                logging_steps = step * self.cfg.algorithm.n_minibatches
                 log_time_metrics = {f"time/{k}": v for k, v in time_metrics.items()}
 
                 # Agent metrics of the groups completed since the last drain.
@@ -618,6 +626,14 @@ class AsyncAgentRunner(AgentRunner):
                     }
                 )
                 self.metric_logger.log(rollout_metrics, logging_steps)
+                if skipped_batch:
+                    if run_time_exceeded:
+                        logging.info(
+                            f"Time limit given by run_timer={self.run_timer} reached. Stopping run"
+                        )
+                        break
+                    continue
+
                 for i in range(self.cfg.algorithm.n_minibatches):
                     training_metrics = {
                         f"train/{k}": v for k, v in actor_training_metrics[i].items()

@@ -19,6 +19,7 @@ import unittest
 from datetime import timedelta
 from math import log
 
+import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
@@ -1696,6 +1697,253 @@ class TestDistillation(unittest.TestCase):
         self.assertEqual(rollout_metrics["data_staleness/mean"], 3.0)
         self.assertEqual(rollout_metrics["version_span/mean"], 1.0)
         self.assertEqual(rollout_metrics["queue_steps/mean"], 2.0)
+
+
+def _runner_with_empty_distillation_batch(runner_cls):
+    from unittest.mock import Mock
+
+    from omegaconf import OmegaConf
+
+    from rlinf.utils.distributed import ScopedTimer
+    from rlinf.utils.timers import Timer
+
+    runner = runner_cls.__new__(runner_cls)
+    runner.cfg = OmegaConf.create(
+        {
+            "runner": {"max_epochs": 1, "val_check_interval": -1, "save_interval": -1},
+            "algorithm": {"n_minibatches": 1, "group_size": 1},
+            "actor": {"training_backend": "megatron"},
+            "distillation": {},
+        }
+    )
+    runner.distillation_plan = DistillationPlan(enabled=True, teacher_keys=("default",))
+    runner.global_steps = 0
+    runner.max_steps = 1
+    runner.timer = ScopedTimer(trace=False)
+    runner.run_timer = Timer(None)
+    runner.metric_logger = Mock()
+    runner.rollout = Mock()
+    runner.agent_loop = Mock()
+    runner.actor = Mock()
+    runner.tool_workers = {}
+    runner.solid_rollouts = {}
+    runner.dataloader_channel = Mock()
+    runner.rollout_channel = Mock()
+    runner.teacher_runtime = Mock()
+    runner.teacher_runtime.take_metrics.return_value = {"teacher/tokens": 0.0}
+    actor_handle = runner.actor.run_training.return_value
+    actor_handle.done.return_value = True
+    actor_handle.wait.return_value = [({"skipped_empty_batch": 1.0}, None)]
+    actor_handle.consume_duration.return_value = 0.0
+    return runner
+
+
+def test_agent_runner_logs_empty_distillation_batch():
+    from types import SimpleNamespace
+
+    from rlinf.runners.agent_runner import AgentRunner
+
+    runner = _runner_with_empty_distillation_batch(AgentRunner)
+    runner.num_steps_per_epoch = runner.batch_split_num = 1
+    runner.train_dataloader = [
+        {
+            "prompt": torch.tensor([[1]]),
+            "length": torch.tensor([1]),
+            "answer": ["answer"],
+            "image_data": [None],
+            "multi_modal_inputs": [None],
+        }
+    ]
+    runner.component_placement = SimpleNamespace(is_collocated=True, is_auto=False)
+    runner.has_dedicated_actor_inference = False
+    runner.has_dedicated_critic_inference = False
+    runner.generate_input_channel = runner.generate_output_channel = None
+    runner.is_pipeline = runner.recompute_logprobs = False
+    runner.reward = None
+    rollout_handle = runner.agent_loop.run_agentloop_rollout.return_value
+    rollout_handle.wait.return_value = [{"agent/groups": 1}]
+    rollout_handle.consume_duration.return_value = 0.0
+
+    runner.run()
+
+    runner.metric_logger.log.assert_any_call({"rollout/skipped_empty_batch": 1.0}, 0)
+    assert not any(
+        key.startswith("train/")
+        for args, _ in runner.metric_logger.log.call_args_list
+        for key in args[0]
+    )
+    runner.metric_logger.finish.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    ("initial_step", "save_interval", "saves_checkpoint"),
+    [(0, 1, False), (1, 2, True), (1, 1, False), (1, -1, False)],
+)
+def test_async_agent_runner_retries_empty_distillation_batch(
+    monkeypatch, initial_step, save_interval, saves_checkpoint
+):
+    import asyncio
+    from unittest.mock import Mock, call
+
+    from rlinf.runners import async_agent_runner
+
+    runner = _runner_with_empty_distillation_batch(async_agent_runner.AsyncAgentRunner)
+    runner.global_steps = initial_step
+    runner.max_steps = initial_step + 1
+    runner.cfg.runner.save_interval = save_interval
+    runner.cfg.runner.output_dir = "unused"
+    runner.cfg.runner.experiment_name = "distillation"
+    runner.run_timer = Mock()
+    runner.run_timer.is_finished.side_effect = [False, True]
+    runner._rollout_loaded_versions = {0: initial_step}
+    runner.pause_mode = "retract"
+    runner.agent_output_channel = Mock()
+    runner.agent_metric_channel = asyncio.Queue()
+    runner.agent_metric_channel.put_nowait(
+        {"bucket": None, "metrics": {"__sum__/agent/groups": 1}}
+    )
+    runner.agent_loop.pop_idle_stats.return_value.wait.return_value = [(1.0, 2.0)]
+    runner.agent_loop.num_inflight_groups.return_value.wait.return_value = [0]
+    runner.rollout_buffer = Mock()
+    runner.rollout_buffer.get_metrics.return_value.wait.return_value = [
+        dict.fromkeys(
+            (
+                "size",
+                "inflight_groups",
+                "inflight_group_limit",
+                "issued_groups",
+                "batch_issue_versions",
+                "batch_oldest_issue_version_ratio",
+                "admission_wait_buffer_full",
+                "admission_wait_inflight_limit",
+                "dropped_groups",
+                "repeatedly_dropped_prompts",
+            ),
+            0,
+        )
+    ]
+    server = Mock()
+    server.get_metrics.return_value.wait.return_value = [
+        {
+            "session_server/forward_count": 1,
+            "session_server/forward_time_total_s": 0.25,
+        }
+    ]
+    runner._session_servers = [server]
+    runner._session_router = Mock()
+    runner._session_serve_handles = []
+    runner._session_payload_channels = []
+    progress = Mock()
+    monkeypatch.setattr(async_agent_runner, "tqdm", Mock(return_value=progress))
+
+    runner.run()
+
+    assert runner.global_steps == initial_step
+    release_calls = runner.rollout_buffer.release_batch.call_args_list
+    assert release_calls == [call(version=initial_step)] * 2
+    assert runner.rollout_buffer.finish_skipped_batch.call_args_list == [call()] * 2
+    assert runner.rollout_buffer.finish_skipped_batch.return_value.wait.call_count == 2
+    assert runner.actor.run_training.call_count == 2
+    runner.rollout.sync_model_from_actor.assert_called_once_with(version=initial_step)
+    runner.rollout_buffer.set_loaded_versions.assert_called_once_with({0: initial_step})
+    server.set_loaded_versions.assert_called_once_with({0: initial_step})
+    if saves_checkpoint:
+        path = f"unused/distillation/checkpoints/global_step_{initial_step}"
+        runner.actor.save_checkpoint.assert_called_once_with(
+            f"{path}/actor", initial_step
+        )
+        runner.rollout_buffer.save_checkpoint.assert_called_once_with(
+            f"{path}/data", runner.teacher_runtime.manifest
+        )
+    else:
+        runner.actor.save_checkpoint.assert_not_called()
+        runner.rollout_buffer.save_checkpoint.assert_not_called()
+    progress.update.assert_not_called()
+    runner.metric_logger.finish.assert_called_once()
+    assert runner.actor.run_training.return_value.consume_duration.call_count == 2
+    assert runner.agent_loop.pop_idle_stats.call_count == 2
+    assert runner.rollout_buffer.get_metrics.call_count == 2
+    assert server.get_metrics.call_count == 2
+    assert runner.teacher_runtime.take_metrics.call_count == 2
+    runner.metric_logger.log.assert_any_call({"agent/groups": 1}, initial_step)
+    runner.metric_logger.log.assert_any_call({"teacher/tokens": 0.0}, initial_step)
+    assert runner.timer.consume_durations() == {}
+
+    skipped_steps = []
+    for (metrics, step), _ in runner.metric_logger.log.call_args_list:
+        if metrics.get("rollout/skipped_empty_batch") == 1.0:
+            skipped_steps.append(step)
+            assert metrics["rollout/agent_loop_idle_ratio"] == 0.5
+            assert metrics["rollout/session_server/forward_time_avg_s"] == 0.25
+    assert skipped_steps == [initial_step] * 2
+
+
+@pytest.mark.parametrize(
+    ("greedy", "temperature", "error"),
+    [(True, 1.0, "untruncated categorical sampling"), (False, 0.5, "temperatures")],
+)
+def test_mc_sampler_validates_before_sampling(monkeypatch, greedy, temperature, error):
+    from types import SimpleNamespace
+
+    sglang_sampler = pytest.importorskip("sglang.srt.layers.sampler")
+    from rlinf.hybrid_engines.sglang.common.mc_sampler import MCSampler
+
+    def unexpected_sampling(*args):
+        pytest.fail("SGLang sampling started before MC-K validation")
+
+    monkeypatch.setattr(sglang_sampler.Sampler, "__init__", torch.nn.Module.__init__)
+    monkeypatch.setattr(sglang_sampler.Sampler, "forward", unexpected_sampling)
+    sampler = MCSampler(mc_k=2, effective_vocab_size=2)
+    sampling_info = SimpleNamespace(
+        is_all_greedy=greedy,
+        need_top_p_sampling=False,
+        need_top_k_sampling=False,
+        need_min_p_sampling=False,
+        temperatures=torch.tensor([[temperature]]),
+    )
+
+    with pytest.raises(ValueError, match=error):
+        sampler.forward(None, sampling_info, True, [], [], None)
+
+
+@pytest.mark.parametrize("backend", ["fsdp", "megatron"])
+def test_actor_inference_forwards_empty_distillation_batch(backend):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    if backend == "fsdp":
+        from rlinf.workers.actor.ma_fsdp_actor_worker import MAFSDPActor
+
+        actor = MAFSDPActor.__new__(MAFSDPActor)
+        actor.is_pipeline = False
+    else:
+        pytest.importorskip("megatron.core")
+        pytest.importorskip("megatron.training")
+        from rlinf.workers.actor.ma_megatron_actor_worker import MAMegatronActor
+
+        actor = MAMegatronActor.__new__(MAMegatronActor)
+        actor.scheduler_offload_sync = Mock()
+
+    actor._timer_metrics = {}
+    actor.distillation_plan = DistillationPlan(enabled=True)
+    batch, results = {"input_ids": []}, [object(), object()]
+    actor.get_step_batch = Mock(return_value=(batch, results))
+    actor.prepare_distillation_targets = Mock(return_value=None)
+    actor._load_weight_and_optimizer = Mock()
+    actor.inference_step = Mock()
+    input_channel = Mock()
+    forwarded = []
+    output_channel = SimpleNamespace(is_local=True, put=forwarded.append)
+
+    actor.run_inference(input_channel, output_channel, compute_ref_logprobs=True)
+
+    actor.prepare_distillation_targets.assert_called_once_with(batch)
+    actor._load_weight_and_optimizer.assert_not_called()
+    actor.inference_step.assert_not_called()
+    if backend == "megatron":
+        actor.scheduler_offload_sync.assert_not_called()
+    assert actor.pop_execution_time("run_inference") >= 0.0
+    assert forwarded == results
 
 
 if __name__ == "__main__":

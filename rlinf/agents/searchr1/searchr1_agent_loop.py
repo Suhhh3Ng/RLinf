@@ -266,7 +266,9 @@ class Searchr1AgentLoopWorker(MultiAgentLoopWorker):
         # Training: idx_to_sub_traj for loss scaling (single agent, all 0s)
         idx_to_sub_traj = []
         for task_result in task_results:
-            for _ in task_result.single_turn_outputs:
+            for turn in task_result.single_turn_outputs:
+                if turn.extra_fields.get("not_training", False):
+                    continue
                 idx_to_sub_traj.append(0)
         extra_fields_train = {"idx_to_sub_traj": idx_to_sub_traj}
         return None, None, None, extra_fields_train

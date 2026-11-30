@@ -1,7 +1,7 @@
 Agent 与 LLM
 ============
 
-基于 RLinf 的分布式 worker 运行时、Megatron / FSDP 训练后端与 SGLang / vLLM 推理引擎，覆盖 **推理训练**\ （文本与多模态）、**Agent 训练**\ （多轮工具调用、多 Agent 与在线代码补全）以及 **图像与视频生成**。
+用 RLinf 的分布式 worker 运行时、Megatron / FSDP 训练后端与 SGLang / vLLM rollout 引擎，训练 **推理模型**\ （文本与多模态）、**Agent**\ （多轮工具调用、多 Agent 与在线代码补全）以及 **图像与视频生成模型**。
 
 运行推理或 Agent 示例前，先按 :doc:`安装 <../../start/installation>` 执行 ``bash requirements/install.sh agentic``；图像与视频生成示例使用 ``bash requirements/install.sh embodied --model diffusion``。
 
@@ -19,10 +19,10 @@ Agent 与 LLM
    * - :doc:`推理训练 <math_reasoning/index>`
      - Moonlight-16B、Qwen2.5、Qwen3.5、Qwen3-VL（Megatron / FSDP + SGLang / vLLM）
      - GRPO、PPO、OPD（文本与视觉推理）
-     - :doc:`Moonlight-16B <math_reasoning/moonlight>`、:doc:`Qwen2.5 GRPO <math_reasoning/reasoning>`、:doc:`Qwen2.5 PPO <math_reasoning/reasoning_ppo>`、:doc:`LLM OPD <math_reasoning/opd>`、:doc:`Qwen3-VL Geo3K <qwen3_vl_geo3k>`
+     - :doc:`LLM OPD <math_reasoning/opd>`、:doc:`Moonlight-16B <math_reasoning/moonlight>`、:doc:`Qwen2.5 GRPO <math_reasoning/reasoning>`、:doc:`Qwen2.5 PPO <math_reasoning/reasoning_ppo>`、:doc:`Qwen3-VL Geo3K <qwen3_vl_geo3k>`
    * - :doc:`Agent 训练 <agents/index>`
      - Agent Lightning、GLM-4.7-Flash、Qwen2.5、Qwen3（1.7B / 4B / 8B）
-     - 多轮工具调用、MARL、在线 RL、MOPD
+     - 多轮工具调用、MARL、在线 RL、多 Teacher OPD
      - :doc:`AgentLightning <agentlightning_calc_x>`、:doc:`Coding Online RL <coding_online_rl>`、:doc:`EnvScaler <envscaler>`、:doc:`rStar2 <rstar2>`、:doc:`Search-R1 <searchr1/index>`、:doc:`WideSeek-R1 <wideseek_r1/index>`
    * - :doc:`图像与视频生成 <../video_models>`
      - SD3.5 Medium、Wan2.2 TI2V 5B（Diffusers）
@@ -34,6 +34,12 @@ Agent 与 LLM
 
 .. grid:: 1 2 2 4
    :gutter: 3
+
+   .. grid-item-card:: LLM On-Policy 蒸馏（OPD）
+      :link: math_reasoning/opd
+      :link-type: doc
+
+      使用一个或多个冻结 Teacher 的同步与异步 on-policy 蒸馏，支持 FSDP / FSDP2 与 vLLM / SGLang。
 
    .. grid-item-card:: Moonlight-16B（MoE GRPO）
       :link: math_reasoning/moonlight
@@ -59,12 +65,6 @@ Agent 与 LLM
 
       基于 FSDP 与 SGLang 的视觉语言模型 GRPO 训练，面向 Geo3K 几何推理任务。
 
-   .. grid-item-card:: LLM On-Policy 蒸馏（OPD）
-      :link: math_reasoning/opd
-      :link-type: doc
-
-      基于单/多冻结 Teacher 的同步 on-policy 蒸馏训练，支持 FSDP 与 Megatron Actor。
-
 Agent 训练
 ----------
 
@@ -87,7 +87,7 @@ Agent 训练
       :link: envscaler
       :link-type: doc
 
-      在 2,550 个有状态业务数据库工具调用场景上用 GRPO 或多 Teacher OPD 训练 Qwen3。
+      在 2,550 个有状态的业务数据库场景上，用 GRPO 或多 Teacher OPD 训练 Qwen3 工具调用。
 
    .. grid-item-card:: rStar2
       :link: rstar2

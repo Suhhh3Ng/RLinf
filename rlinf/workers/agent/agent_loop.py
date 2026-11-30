@@ -1462,7 +1462,15 @@ class ReasoningDistillationWorker(MultiAgentLoopWorker):
         response = result["output_ids"]
         reward = None
         if self.reward_fn is not None:
-            text = self.tokenizer.decode(response, skip_special_tokens=True)
+            reward_response = response
+            scorer = getattr(self, "_teacher_scorer", None)
+            if scorer is not None:
+                from rlinf.workers.teacher.scoring import valid_response_length
+
+                reward_response = response[
+                    : valid_response_length(response, scorer.vocab_size)
+                ]
+            text = self.tokenizer.decode(reward_response, skip_special_tokens=True)
             kwargs = {}
             if self.cfg.reward.get("use_prompt", False):
                 kwargs["prompts"] = [

@@ -437,6 +437,12 @@ class RolloutBuffer:
         self._admission_event.set()
         return entries
 
+    def finish_skipped_batch(self) -> None:
+        """Return the admission capacity held by a skipped batch."""
+        if self.training_groups:
+            self.training_groups = 0
+            self._admission_event.set()
+
     def get_step_metrics(self) -> dict:
         """Drain the per-step counters and read the gauges.
 
@@ -766,6 +772,10 @@ class RolloutBufferWorker(Worker):
         self.buffer.pending_release_version = version
         if self.buffer.can_release():
             await self._dispatch_release(self._rollout_channel)
+
+    async def finish_skipped_batch(self) -> None:
+        """Release the admission capacity held by a skipped training batch."""
+        self.buffer.finish_skipped_batch()
 
     async def set_loaded_versions(self, versions: dict[int, int]):
         self.buffer.set_loaded_versions(versions)

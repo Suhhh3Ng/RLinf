@@ -323,6 +323,13 @@ class TestTeacher(unittest.TestCase):
             expected.gather(-1, emitted.long()[:, None]).squeeze(-1),
         )
 
+        sampling.temperatures[1, 0] = 0.5
+        output = SimpleNamespace(next_token_logits=raw.clone(), customized_info=None)
+        with self.assertRaisesRegex(
+            ValueError, r"Expected MC-K sampling temperatures of 1\.0"
+        ):
+            sampler(output, sampling, True, [0, 0], [None, None], torch.zeros(2))
+
     def test_scoring_budget_includes_intermediate_objects(self):
         backend = VLLMTeacherBackend(
             TeacherModelConfig(

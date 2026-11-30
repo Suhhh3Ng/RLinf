@@ -202,5 +202,10 @@ class EnvScalerAgentLoopWorker(MultiAgentLoopWorker):
         """Identify the single policy within each GRPO trajectory."""
         if self.is_eval:
             return None, None, answer, {}
-        turn_count = sum(len(result.single_turn_outputs) for result in task_results)
+        turn_count = sum(
+            1
+            for result in task_results
+            for turn in result.single_turn_outputs
+            if not turn.extra_fields.get("not_training", False)
+        )
         return None, None, None, {"idx_to_sub_traj": [0] * turn_count}
