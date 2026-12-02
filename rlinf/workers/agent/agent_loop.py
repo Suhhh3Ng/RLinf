@@ -17,9 +17,9 @@ import contextvars
 import copy
 import json
 import time
-from collections.abc import Sequence
-from dataclasses import dataclass, field
-from typing import Any, Optional
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Any, Optional
 from uuid import uuid4
 
 from omegaconf import DictConfig
@@ -30,12 +30,15 @@ from rlinf.agents.tool_call.schema import (
     ToolRequest,
     ToolResponse,
 )
+from rlinf.algorithms.distillation.config import is_token_batch_enabled
 from rlinf.algorithms.registry import get_toolcall_parser
 from rlinf.data.schema.reasoning_requests import RolloutRequest
 from rlinf.data.schema.reasoning_results import (
     DiscardedGroup,
     DynamicRolloutResult,
+    GroupCompleted,
     RolloutResult,
+    StreamedTurnResult,
 )
 from rlinf.models.tokenization.hf import hf_tokenizer
 from rlinf.scheduler import Channel, Worker
@@ -48,6 +51,10 @@ from rlinf.workers.agent.session_server_client import (
 )
 from rlinf.workers.agent.tool_worker import ToolChannelInfo
 from rlinf.workers.rollout.utils import green
+
+if TYPE_CHECKING:
+    from rlinf.data.schema.distillation import SampleContext
+    from rlinf.workers.teacher.scoring import RolloutTeacherScorer
 
 
 @dataclass
@@ -170,6 +177,7 @@ class AgentLoopWorker(Worker):
         self._agent_metric_channel = None
         self._producer_error = None
         self._inflight_groups = set()
+        self._teacher_scorer: RolloutTeacherScorer | None = None
         # Session server transport, set by init_worker when the runner passes
         # the session server URLs instead of a generate channel pair.
         self.session_server_client: Optional[SessionServerClient] = None
@@ -820,6 +828,15 @@ class MultiAgentLoopWorker(AgentLoopWorker):
         self.extra_keys_turn = None
         self.extra_keys_traj = None
         self.is_eval = self.cfg.runner.task_type == "reasoning_eval"
+        self._turn_emitter: contextvars.ContextVar[
+            Optional[Callable[[AgentLoopOutput], Awaitable[None]]]
+        ] = contextvars.ContextVar("turn_emitter", default=None)
+
+    async def emit_turn(self, turn: AgentLoopOutput) -> None:
+        """Submit a generated turn to the current episode's emitter when bound."""
+        emitter = self._turn_emitter.get()
+        if emitter is not None:
+            await emitter(turn)
 
     async def run_agentloop_rollout_group(
         self,
@@ -848,6 +865,18 @@ class MultiAgentLoopWorker(AgentLoopWorker):
         if self.session_server_client is not None:
             return await self._run_session_server_group(
                 input_ids, answer, group_size, group_id, task_name
+            )
+        if group_id is not None and is_token_batch_enabled(self.cfg):
+            assert group_size == 1, (
+                f"Expected one trajectory per streamed group, got {group_size}"
+            )
+            return await self._run_streaming_rollout_group(
+                input_ids,
+                answer,
+                output_channel,
+                group_id,
+                task_name,
+                sample_contexts[0] if sample_contexts else None,
             )
         rollout_tasks: list[asyncio.Task[MultiAgentLoopOutput]] = []
         # grpo group_size
@@ -888,6 +917,112 @@ class MultiAgentLoopWorker(AgentLoopWorker):
                 DiscardedGroup(group_id=group_id, reason=e.reason),
                 async_op=True,
             ).async_wait()
+        return agent_metrics
+
+    async def _run_streaming_rollout_group(
+        self,
+        input_ids: list[int],
+        answer: Any,
+        output_channel: Channel,
+        group_id: int,
+        task_name: str | None,
+        context: "SampleContext | None",
+    ) -> dict:
+        from rlinf.workers.teacher.scoring import StreamingEpisodeTeacherScorer
+
+        scorer = self._teacher_scorer
+        assert scorer is not None, (
+            "Expected a configured Teacher scorer for streaming rollout, got None"
+        )
+        episode_scorer = StreamingEpisodeTeacherScorer(scorer, context=context)
+        turn_tasks: list[asyncio.Task[None]] = []
+        turn_failure: BaseException | None = None
+        emitted_turn_ids: set[int] = set()
+        emitted_count = 0
+
+        def _cancel_query_on_turn_failure(task: asyncio.Task[None]) -> None:
+            nonlocal turn_failure
+            if turn_failure is None and not task.cancelled():
+                error = task.exception()
+                if error is not None:
+                    turn_failure = error
+                    query_task.cancel()
+
+        async def _score_and_put(index: int, turn_output: MultiAgentLoopOutput) -> None:
+            (snapshot,) = turn_output.single_turn_outputs
+            await episode_scorer.score_prepared_turn(index, snapshot)
+            task_results = [turn_output]
+            extra_fields = self.gen_extra_fields(task_results, answer)
+            result = self.get_rollout_result(task_results, *extra_fields)
+            result.group_id = group_id
+            result.task_name = task_name
+            await output_channel.put(
+                StreamedTurnResult(group_id=group_id, turn_index=index, result=result),
+                async_op=True,
+            ).async_wait()
+
+        async def _emit(
+            turn: AgentLoopOutput, *, trajectory_fields: dict[str, Any] | None = None
+        ) -> None:
+            nonlocal emitted_count
+            turn_id = id(turn)
+            if turn_id in emitted_turn_ids:
+                return
+            emitted_turn_ids.add(turn_id)
+            index, trainable = episode_scorer.prepare_turn(turn)
+            if trainable:
+                # The environment can update terminal status and reward after emission.
+                snapshot = replace(
+                    turn, reward_score=None, extra_fields=turn.extra_fields.copy()
+                )
+                turn_output = MultiAgentLoopOutput(
+                    [snapshot], extra_fields=trajectory_fields or {}
+                )
+                emitted_count += 1
+                task = asyncio.create_task(_score_and_put(index, turn_output))
+                task.add_done_callback(_cancel_query_on_turn_failure)
+                turn_tasks.append(task)
+
+        try:
+            token = self._turn_emitter.set(_emit)
+            try:
+                scorer.validate_prompt(input_ids)
+                query_task = asyncio.create_task(
+                    self.run_one_query(copy.deepcopy(input_ids), answer=answer)
+                )
+                try:
+                    output = await query_task
+                except asyncio.CancelledError:
+                    if turn_failure is not None:
+                        raise turn_failure from None
+                    raise
+                for turn in output.single_turn_outputs:
+                    await _emit(turn, trajectory_fields=output.extra_fields)
+                await asyncio.gather(*turn_tasks)
+            except BaseException:
+                for task in turn_tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*turn_tasks, return_exceptions=True)
+                raise
+            finally:
+                self._turn_emitter.reset(token)
+
+            task_results = [output]
+            extra_fields = self.gen_extra_fields(task_results, answer)
+            result = self.get_rollout_result(task_results, *extra_fields)
+            result.group_id = group_id
+            result.task_name = task_name
+            agent_metrics = self.get_rollout_metrics(result)
+            await output_channel.put(
+                GroupCompleted(group_id=group_id, num_emitted_turns=emitted_count),
+                async_op=True,
+            ).async_wait()
+        except GroupDiscarded as error:
+            await output_channel.put(
+                DiscardedGroup(group_id=group_id, reason=error.reason), async_op=True
+            ).async_wait()
+            return {}
         return agent_metrics
 
     async def _run_session_server_group(
@@ -1395,6 +1530,7 @@ class MultiAgentLoopWorker(AgentLoopWorker):
 
         if llm_output is not None:
             output_buffer.append(llm_output)
+            await self.emit_turn(llm_output)
 
         if not is_continue:
             return False, None

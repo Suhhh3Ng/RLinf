@@ -14,20 +14,26 @@
 
 """Distillation values, gradients, masking and distributed normalization."""
 
+import json
 import tempfile
 import unittest
+from dataclasses import FrozenInstanceError, replace
 from datetime import timedelta
 from math import log
+from pathlib import Path
 
 import pytest
 import torch
 import torch.distributed as dist
 import torch.multiprocessing as mp
+from omegaconf import OmegaConf
 
 from rlinf.algorithms.distillation.config import (
     DistillationLossConfig,
     DistillationPlan,
+    TokenBatchConfig,
     build_distillation_plan,
+    build_token_batch_config,
 )
 from rlinf.algorithms.distillation.fsdp import compute_distribution_loss
 from rlinf.algorithms.distillation.losses import (
@@ -45,6 +51,17 @@ from rlinf.algorithms.distillation.megatron import (
 from rlinf.algorithms.losses import (
     compute_ppo_actor_loss,
     compute_ppo_actor_loss_tokens,
+)
+from rlinf.data.schema.distillation import (
+    SampleContext,
+    TeacherTargets,
+    teacher_targets_to_batch,
+)
+from rlinf.data.schema.reasoning_results import (
+    DynamicRolloutResult,
+    GroupCompleted,
+    RolloutBatchShard,
+    StreamedTurnResult,
 )
 
 MODES = (
@@ -1776,11 +1793,17 @@ def test_agent_runner_logs_empty_distillation_batch():
 
 
 @pytest.mark.parametrize(
-    ("initial_step", "save_interval", "saves_checkpoint"),
-    [(0, 1, False), (1, 2, True), (1, 1, False), (1, -1, False)],
+    ("initial_step", "save_interval", "saves_checkpoint", "token_batch"),
+    [
+        (0, 1, False, False),
+        (1, 2, True, False),
+        (1, 1, False, False),
+        (1, -1, False, False),
+        (0, 1, False, True),
+    ],
 )
 def test_async_agent_runner_retries_empty_distillation_batch(
-    monkeypatch, initial_step, save_interval, saves_checkpoint
+    monkeypatch, initial_step, save_interval, saves_checkpoint, token_batch
 ):
     import asyncio
     from unittest.mock import Mock, call
@@ -1797,6 +1820,8 @@ def test_async_agent_runner_retries_empty_distillation_batch(
     runner.run_timer.is_finished.side_effect = [False, True]
     runner._rollout_loaded_versions = {0: initial_step}
     runner.pause_mode = "retract"
+    runner.generate_input_channel = Mock()
+    runner.generate_output_channel = Mock()
     runner.agent_output_channel = Mock()
     runner.agent_metric_channel = asyncio.Queue()
     runner.agent_metric_channel.put_nowait(
@@ -1822,6 +1847,29 @@ def test_async_agent_runner_retries_empty_distillation_batch(
             0,
         )
     ]
+    teacher_metrics = {}
+    if token_batch:
+        runner.cfg.rollout_buffer = {"token_batch": {"enabled": True}}
+        teacher_metrics = {
+            f"{teacher}/{metric}": value
+            for teacher in ("tooluse", "math")
+            for value, metric in enumerate(
+                (
+                    "buffered_tokens",
+                    "inflight_groups",
+                    "est_inflight_tokens",
+                    "ema_tokens_per_group",
+                    "released_tokens",
+                    "released_groups",
+                    "split_count",
+                    "credit_tokens",
+                ),
+                start=1,
+            )
+        }
+        runner.rollout_buffer.get_metrics.return_value.wait.return_value[0].update(
+            teacher_metrics
+        )
     server = Mock()
     server.get_metrics.return_value.wait.return_value = [
         {
@@ -1829,7 +1877,7 @@ def test_async_agent_runner_retries_empty_distillation_batch(
             "session_server/forward_time_total_s": 0.25,
         }
     ]
-    runner._session_servers = [server]
+    runner._session_servers = None if token_batch else [server]
     runner._session_router = Mock()
     runner._session_serve_handles = []
     runner._session_payload_channels = []
@@ -1846,7 +1894,8 @@ def test_async_agent_runner_retries_empty_distillation_batch(
     assert runner.actor.run_training.call_count == 2
     runner.rollout.sync_model_from_actor.assert_called_once_with(version=initial_step)
     runner.rollout_buffer.set_loaded_versions.assert_called_once_with({0: initial_step})
-    server.set_loaded_versions.assert_called_once_with({0: initial_step})
+    if not token_batch:
+        server.set_loaded_versions.assert_called_once_with({0: initial_step})
     if saves_checkpoint:
         path = f"unused/distillation/checkpoints/global_step_{initial_step}"
         runner.actor.save_checkpoint.assert_called_once_with(
@@ -1863,7 +1912,7 @@ def test_async_agent_runner_retries_empty_distillation_batch(
     assert runner.actor.run_training.return_value.consume_duration.call_count == 2
     assert runner.agent_loop.pop_idle_stats.call_count == 2
     assert runner.rollout_buffer.get_metrics.call_count == 2
-    assert server.get_metrics.call_count == 2
+    assert server.get_metrics.call_count == (0 if token_batch else 2)
     assert runner.teacher_runtime.take_metrics.call_count == 2
     runner.metric_logger.log.assert_any_call({"agent/groups": 1}, initial_step)
     runner.metric_logger.log.assert_any_call({"teacher/tokens": 0.0}, initial_step)
@@ -1874,7 +1923,10 @@ def test_async_agent_runner_retries_empty_distillation_batch(
         if metrics.get("rollout/skipped_empty_batch") == 1.0:
             skipped_steps.append(step)
             assert metrics["rollout/agent_loop_idle_ratio"] == 0.5
-            assert metrics["rollout/session_server/forward_time_avg_s"] == 0.25
+            if not token_batch:
+                assert metrics["rollout/session_server/forward_time_avg_s"] == 0.25
+            for key, value in teacher_metrics.items():
+                assert metrics[f"rollout/buffer/{key}"] == value
     assert skipped_steps == [initial_step] * 2
 
 
@@ -1944,6 +1996,911 @@ def test_actor_inference_forwards_empty_distillation_batch(backend):
         actor.scheduler_offload_sync.assert_not_called()
     assert actor.pop_execution_time("run_inference") >= 0.0
     assert forwarded == results
+
+
+def _make_token_targets(target_format, token_ids, prompt, response_mask):
+    vocab_size = max(token_ids) + 1
+    width = {"sampled": 1, "sparse": vocab_size, "full": vocab_size, "mc": 4}[
+        target_format
+    ]
+    length = len(token_ids)
+    logprobs = -torch.arange(1, length * width + 1, dtype=torch.float32).view(
+        length, width
+    )
+    ids = torch.tensor(token_ids)[:, None].expand(-1, width).clone()
+    if target_format == "sparse":
+        ids = torch.arange(width).expand(length, -1)
+    padding = None
+    if target_format in {"full", "sparse"}:
+        scores = torch.cat((logprobs, logprobs[:, :1]), dim=-1).log_softmax(-1)
+        logprobs, padding = scores[:, :-1], scores[:, -1]
+    return TeacherTargets(
+        request_id=f"sample/{prompt}",
+        teacher_key="math",
+        model_fingerprint="model",
+        target_format=target_format,
+        student_policy_version=None,
+        token_ids=None if target_format == "full" else ids,
+        logprobs=logprobs,
+        valid_mask=torch.tensor([False] * prompt + response_mask, dtype=torch.bool),
+        context=SampleContext(
+            group_id="group", sample_id="sample", teacher_key="math", teacher_index=0
+        ),
+        behavior_logprobs=logprobs - 1 if target_format == "mc" else None,
+        teacher_padding_logprob=padding,
+    )
+
+
+@pytest.mark.parametrize("target_format", ["sampled", "sparse", "full", "mc"])
+def test_teacher_targets_slice_and_mask_keep_positions(target_format):
+    targets = _make_token_targets(
+        target_format, list(range(7)), 2, [True, False, True, True, False]
+    )
+    original_mask = targets.valid_mask.clone()
+    head = targets.slice_head(5)
+    tail = targets.mask_prefix(5)
+    ragged = teacher_targets_to_batch(
+        [head, tail], [2, 5], [3, 2], None, response_only=False
+    )
+    padded = teacher_targets_to_batch(
+        [head, tail], [2, 5], [3, 2], 3, response_only=True
+    )
+    for attr, batch_key in (
+        ("logprobs", "teacher_logprobs"),
+        ("valid_mask", "teacher_valid_mask"),
+        ("token_ids", "teacher_token_ids"),
+        ("teacher_padding_logprob", "teacher_padding_logprob"),
+        ("behavior_logprobs", "distillation_behavior_logprobs"),
+    ):
+        original = getattr(targets, attr)
+        head_row = getattr(head, attr)
+        tail_row = getattr(tail, attr)
+        if original is None:
+            assert head_row is None and tail_row is None
+            continue
+        assert head_row.data_ptr() == original.data_ptr()
+        torch.testing.assert_close(head_row, original[:5])
+        if attr == "valid_mask":
+            assert tail_row.data_ptr() != original.data_ptr()
+            assert not (head_row & tail_row[:5]).any()
+            torch.testing.assert_close(torch.cat((head_row, tail_row[5:])), original)
+        else:
+            assert tail_row is original
+        torch.testing.assert_close(ragged[batch_key][0], head_row)
+        torch.testing.assert_close(ragged[batch_key][1], tail_row)
+        torch.testing.assert_close(padded[batch_key][0], head_row[2:])
+        torch.testing.assert_close(padded[batch_key][1, :2], tail_row[5:])
+    assert head.context is targets.context and tail.context is targets.context
+    torch.testing.assert_close(targets.valid_mask, original_mask)
+    torch.testing.assert_close(targets.mask_prefix(0).valid_mask, original_mask)
+    assert not targets.mask_prefix(7).valid_mask.any()
+    torch.testing.assert_close(targets.slice_head(7).logprobs, targets.logprobs)
+    for end in (0, -1, 8):
+        with pytest.raises(ValueError, match="slice end"):
+            targets.slice_head(end)
+    for prefix in (-1, 8):
+        with pytest.raises(ValueError, match="prefix length"):
+            targets.mask_prefix(prefix)
+
+
+def _make_token_rollout(turns):
+    input_ids = [list(range(prompt + len(mask))) for prompt, mask in turns]
+    rows = [torch.arange(len(ids), dtype=torch.float32) for ids in input_ids]
+    return DynamicRolloutResult(
+        num_sequence=len(turns),
+        group_size=1,
+        idx_to_traj=[0] * len(turns),
+        input_ids=input_ids,
+        prompt_lengths=[prompt for prompt, _ in turns],
+        response_lengths=[len(mask) for _, mask in turns],
+        is_end=[False] * (len(turns) - 1) + [True],
+        teacher_targets=[
+            _make_token_targets("mc", ids, prompt, mask)
+            for ids, (prompt, mask) in zip(input_ids, turns)
+        ],
+        rollout_logprobs=[
+            row[prompt:].tolist() for row, (prompt, _) in zip(rows, turns)
+        ],
+        recomputed_logprobs=[row + 1 for row in rows],
+        ref_logprobs=[row + 2 for row in rows],
+        values=[row + 3 for row in rows],
+        returns=[row + 4 for row in rows],
+        advantages=[row + 5 for row in rows],
+        rewards=[1.0] * len(turns),
+        version_start=[10 + i for i in range(len(turns))],
+        version_end=[11 + i for i in range(len(turns))],
+        group_id=7,
+        task_name="math",
+        extra_fields_train={"turn": list(range(len(turns)))},
+        extra_fields_turn={"text": [f"turn {i}" for i in range(len(turns))]},
+        extra_fields_traj={"score": [1.0]},
+        extra_fields_group={"answer": "42"},
+    )
+
+
+@pytest.mark.parametrize("backend", ["fsdp", "megatron"])
+@pytest.mark.parametrize("is_local", [False, True])
+def test_actor_receives_one_token_batch_shard(monkeypatch, backend, is_local):
+    from types import SimpleNamespace
+    from unittest.mock import Mock, call
+
+    if backend == "fsdp":
+        from rlinf.workers.actor import ma_fsdp_actor_worker as worker_module
+
+        actor = object.__new__(worker_module.MAFSDPActor)
+        monkeypatch.setattr(dist, "get_rank", lambda: 2)
+    else:
+        pytest.importorskip("megatron.training")
+        from rlinf.workers import megatron_worker as worker_module
+        from rlinf.workers.actor.ma_megatron_actor_worker import MAMegatronActor
+
+        actor = object.__new__(MAMegatronActor)
+        actor.is_data_io_rank = True
+        actor._group_name = "Actor"
+        actor._timer_metrics = {}
+        monkeypatch.setattr(
+            worker_module,
+            "parallel_state",
+            SimpleNamespace(
+                get_data_parallel_rank=lambda: 2,
+                _MODEL_PARALLEL_GLOBAL_RANKS=[2, 3],
+                _CONTEXT_PARALLEL_GLOBAL_RANKS=[2, 4],
+            ),
+        )
+        actor.broadcast = Mock(side_effect=lambda results, *, groups: results)
+    balance = Mock(side_effect=AssertionError("The buffer already balanced the shard"))
+    monkeypatch.setattr(worker_module, "balance_rollout_groups", balance)
+    actor.enable_dp_load_balance = True
+    actor.cfg = OmegaConf.create(
+        {
+            "algorithm": {"group_size": 1},
+            "rollout_buffer": {"token_batch": {"enabled": True}},
+        }
+    )
+    results = [
+        _make_token_rollout([(2, [True]), (4, [True, False])]),
+        _make_token_rollout([(2, [True, True])]),
+    ]
+    shard = RolloutBatchShard(results=results)
+    channel = SimpleNamespace(is_local=is_local, get=Mock(side_effect=[shard]))
+
+    batch, received = actor.get_step_batch(channel)
+
+    channel.get.assert_called_once_with()
+    balance.assert_not_called()
+    assert received is results
+    assert batch["idx_to_traj"] == [0, 0, 1]
+    assert [row.tolist() for row in batch["input_ids"]] == [
+        ids for result in results for ids in result.input_ids
+    ]
+    assert sum(mask.sum().item() for mask in batch["teacher_valid_mask"]) == 4
+    if is_local:
+        assert "extra:source_dp" not in batch
+    else:
+        assert batch["extra:source_dp"].tolist() == [2, 2, 2]
+        assert [r.extra_fields_train["source_dp"] for r in results] == [[2, 2], [2]]
+    if backend == "megatron" and not is_local:
+        assert actor.broadcast.call_args_list == [
+            call(results, groups=[("Actor", [2, 3])]),
+            call(results, groups=[("Actor", [2, 4])]),
+        ]
+        actor.is_data_io_rank = False
+        actor.broadcast.side_effect = [results, results]
+        peer_batch, peer_results = actor.get_step_batch(channel)
+        channel.get.assert_called_once_with()
+        assert peer_results is results
+        assert peer_batch["extra:source_dp"].tolist() == [2, 2, 2]
+
+    invalid_channel = SimpleNamespace(is_local=True, get=Mock(return_value=results[0]))
+    with pytest.raises(
+        TypeError, match="Expected RolloutBatchShard, got DynamicRolloutResult"
+    ):
+        actor.get_step_batch(invalid_channel)
+
+
+def test_token_rollout_split_single_turn():
+    source = _make_token_rollout([(2, [False, True, False, True])])
+    assert source.teacher_key() == "math"
+    assert source.valid_token_counts() == [2]
+    head, tail = source.split_by_valid_tokens(1)
+    assert head.input_ids == [list(range(4))]
+    assert tail.input_ids[0] is source.input_ids[0]
+    assert head.prompt_lengths == [2] and head.response_lengths == [2]
+    assert tail.prompt_lengths == [4] and tail.response_lengths == [2]
+    assert head.is_end == [False] and tail.is_end == [True]
+    assert head.rollout_logprobs == [[2.0, 3.0]]
+    assert tail.rollout_logprobs == [[4.0, 5.0]]
+    for name in (
+        "recomputed_logprobs",
+        "ref_logprobs",
+        "advantages",
+        "values",
+        "returns",
+    ):
+        original = getattr(source, name)[0]
+        torch.testing.assert_close(getattr(head, name)[0], original[:4])
+        assert getattr(tail, name)[0] is original
+    assert head.valid_token_counts() == tail.valid_token_counts() == [1]
+    assert source.is_end == [True] and source.response_lengths == [4]
+    assert source.split_by_valid_tokens(2) == (source, None)
+    with pytest.raises(ValueError, match="positive integer token_budget"):
+        source.split_by_valid_tokens(0)
+    with pytest.raises(ValueError, match="group_size=1"):
+        replace(source, group_size=2).split_by_valid_tokens(1)
+
+
+def test_token_rollout_split_without_targets():
+    from rlinf.data.schema.distillation import TeacherScoreRequest
+
+    request = TeacherScoreRequest(
+        request_id="sample/0",
+        sample_id="sample",
+        group_id="group",
+        teacher_key="math",
+        input_ids=(1, 2, 3, 4),
+        response_mask=(False, True, True, True),
+        topk=1,
+        tokenizer_fingerprint="tokenizer",
+        selected_token_ids=((1,), (2,), (3,), (4,)),
+        student_policy_version="1",
+    )
+    source = DynamicRolloutResult(
+        group_size=1,
+        num_sequence=1,
+        idx_to_traj=[0],
+        input_ids=[[1, 2, 3, 4]],
+        prompt_lengths=[1],
+        response_lengths=[3],
+        is_end=[True],
+        teacher_requests=[request],
+    )
+    assert source.teacher_key() is None
+    assert source.valid_token_counts() == [3]
+    head, tail = source.split_by_valid_tokens(2)
+    assert head.input_ids == [[1, 2, 3]]
+    assert tail.input_ids == [[1, 2, 3, 4]]
+    assert tail.prompt_lengths == [3]
+    assert head.teacher_targets is None and tail.teacher_targets is None
+    assert head.total_valid_tokens() == 2 and tail.total_valid_tokens() == 1
+    head_request, tail_request = head.teacher_requests[0], tail.teacher_requests[0]
+    assert (
+        len({request.request_id, head_request.request_id, tail_request.request_id}) == 3
+    )
+    assert head_request.input_ids == (1, 2, 3)
+    assert head_request.selected_token_ids == ((1,), (2,), (3,))
+    assert tail_request.input_ids == request.input_ids
+    assert tail_request.response_mask == (False, False, False, True)
+    head_request.validate(vocab_size=5)
+    tail_request.validate(vocab_size=5)
+
+
+@pytest.mark.parametrize(
+    ("budget", "head_positions", "tail_positions", "head_length", "tail_prompt"),
+    [(2, [2, 4], [6, 8, 9, 12, 13], 5, 6), (4, [2, 4, 6, 8], [9, 12, 13], 9, 9)],
+)
+def test_token_rollout_split_and_pack_turns(
+    budget, head_positions, tail_positions, head_length, tail_prompt
+):
+    source = _make_token_rollout(
+        [
+            (2, [True, False, True]),
+            (6, [True, False, True, True]),
+            (11, [False, True, True]),
+        ]
+    )
+    assert source.valid_token_counts() == [2, 3, 2]
+    head, tail = source.split_by_valid_tokens(budget)
+    assert head.total_valid_tokens() == budget
+    assert (
+        head.total_valid_tokens() + tail.total_valid_tokens()
+        == source.total_valid_tokens()
+    )
+    assert head.version_start == source.version_start[: head.num_sequence]
+    assert tail.version_end == source.version_end[-tail.num_sequence :]
+    assert head.extra_fields_train == {"turn": list(range(head.num_sequence))}
+    assert tail.extra_fields_turn == {"text": ["turn 1", "turn 2"]}
+    assert tail.input_ids[0] is source.input_ids[1]
+    for result in (head, tail):
+        assert result.idx_to_traj == [0] * result.num_sequence
+        assert result.rewards == [1.0] * result.num_sequence
+        assert (result.group_id, result.task_name) == (7, "math")
+        assert result.extra_fields_traj == source.extra_fields_traj
+        assert result.extra_fields_group == source.extra_fields_group
+
+    packed_source = DynamicRolloutResult.pack_traj_batch({}, source.to_actor_batch())
+    assert len(packed_source["input_ids"]) == 1
+    for result, positions, length, prompt in (
+        (head, head_positions, head_length, 2),
+        (tail, tail_positions, 14, tail_prompt),
+    ):
+        packed = DynamicRolloutResult.pack_traj_batch({}, result.to_actor_batch())
+        assert packed["prompt_lengths"].tolist() == [prompt]
+        assert packed["input_ids"][0].tolist() == list(range(length))
+        valid = packed["response_mask"][0] & packed["teacher_valid_mask"][0]
+        assert valid.nonzero(as_tuple=True)[0].tolist() == positions
+        for key in (
+            "teacher_logprobs",
+            "teacher_token_ids",
+            "distillation_behavior_logprobs",
+            "rollout_logprobs",
+            "recomputed_logprobs",
+            "advantages",
+            "values",
+            "returns",
+        ):
+            torch.testing.assert_close(
+                packed[key][0][valid], packed_source[key][0][positions]
+            )
+    assert (
+        sorted(head_positions + tail_positions)
+        == (packed_source["response_mask"][0] & packed_source["teacher_valid_mask"][0])
+        .nonzero(as_tuple=True)[0]
+        .tolist()
+    )
+
+
+def test_token_rollout_coalesces_group_fragments_in_prompt_order():
+    source = _make_token_rollout(
+        [(2, [True, True]), (5, [True, False, True]), (8, [True])]
+    )
+    first, later = source.split_by_valid_tokens(2)
+    second, third = later.split_by_valid_tokens(2)
+    second.extra_fields_group = {"answer": "intermediate", "model": "student"}
+    anonymous = replace(first, group_id=None)
+    other = replace(first, group_id=8)
+    multi_trajectory = replace(first, group_size=2)
+    message = StreamedTurnResult(group_id=7, turn_index=2, result=third)
+    completion = GroupCompleted(group_id=7, num_emitted_turns=3)
+    assert message.group_id == completion.group_id
+    assert message.turn_index + 1 == completion.num_emitted_turns
+    shard = RolloutBatchShard(
+        results=[message.result, anonymous, other, first, second, multi_trajectory]
+    )
+    merged, unmatched, other_group, unmatched_multi = (
+        DynamicRolloutResult.coalesce_by_group(shard.results)
+    )
+    assert (
+        unmatched is anonymous
+        and other_group is other
+        and unmatched_multi is multi_trajectory
+    )
+    assert merged.group_size == 1 and merged.idx_to_traj == [0, 0, 0]
+    assert merged.input_ids == source.input_ids
+    assert merged.prompt_lengths == source.prompt_lengths
+    assert merged.response_lengths == source.response_lengths
+    assert merged.version_start == source.version_start
+    assert merged.version_end == source.version_end
+    assert merged.extra_fields_turn == source.extra_fields_turn
+    assert merged.extra_fields_train == source.extra_fields_train
+    assert merged.extra_fields_traj == source.extra_fields_traj
+    assert merged.extra_fields_group == {"answer": "42", "model": "student"}
+    assert merged.rewards == source.rewards
+    assert first.rewards == second.rewards == third.rewards == [1.0]
+    expected = DynamicRolloutResult.pack_traj_batch({}, source.to_actor_batch())
+    packed = DynamicRolloutResult.pack_traj_batch({}, merged.to_actor_batch())
+    assert len(packed["input_ids"]) == 1
+    torch.testing.assert_close(packed, expected)
+    tagged = replace(first, extra_fields_train={"turn": [9]})
+    tied = DynamicRolloutResult.coalesce_by_group([third, tagged, first])[0]
+    assert tied.extra_fields_train == {"turn": [9, 0, 2]}
+
+
+@pytest.fixture
+def token_batch_cfg():
+    return {
+        "runner": {"execution_mode": "separate_async", "max_steps": 5},
+        "algorithm": {
+            "group_size": 1,
+            "n_minibatches": 1,
+            "loss_agg_func": "token-mean",
+            "sampling_params": {"temperature": 1.0},
+        },
+        "distillation": {
+            "enabled": True,
+            "teacher_models": {
+                "math": {"model_path": "math"},
+                "tools": {"model_path": "tools"},
+            },
+        },
+        "rollout_buffer": {
+            "max_inflight_groups": 8,
+            "token_batch": {"enabled": True, "target_tokens": 11},
+        },
+    }
+
+
+def test_token_batch_config_derives_uniform_quotas(token_batch_cfg):
+    cfg = token_batch_cfg
+    plan = build_distillation_plan(cfg)
+    token_batch = build_token_batch_config(cfg, plan, 4)
+    assert token_batch.enabled and token_batch.target_tokens == 11
+    assert token_batch.target_tokens_by_teacher == {"math": 6, "tools": 5}
+    assert token_batch.max_buffered_tokens_by_teacher == {"math": 12, "tools": 10}
+    assert token_batch.max_inflight_groups == 8
+    assert token_batch.max_inflight_groups_by_teacher == {"math": 8, "tools": 8}
+    assert token_batch.initial_tokens_per_group == 4096
+    assert token_batch.min_tokens_per_group_estimate == 256
+    assert token_batch.ema_alpha == 0.1
+    assert token_batch.inflight_estimate_factor == 0.85
+    assert token_batch.min_teacher_ratio_scale == 1.0
+    assert token_batch.rebalance_credit is False
+    assert token_batch.max_credit_ratio == 0.25
+    with pytest.raises(FrozenInstanceError):
+        token_batch.target_tokens = 1
+    with pytest.raises(TypeError):
+        token_batch.target_tokens_by_teacher["math"] = 1
+    cfg["rollout_buffer"]["token_batch"]["enabled"] = False
+    assert build_token_batch_config(cfg, DistillationPlan(), 0) == TokenBatchConfig()
+    del cfg["rollout_buffer"]["token_batch"]
+    assert build_token_batch_config(cfg, DistillationPlan(), 0) == TokenBatchConfig()
+
+
+@pytest.mark.parametrize(
+    ("ratios", "quota"),
+    [
+        (None, {"math": 6, "tools": 5}),
+        ({"tools": 1, "math": 3}, {"math": 8, "tools": 3}),
+        ({"math": 1e308, "tools": 1e308}, {"math": 6, "tools": 5}),
+        ({"math": 1e-300, "tools": 1e300}, {"math": 1, "tools": 10}),
+    ],
+)
+def test_token_batch_config_apportions_quotas_and_caps(token_batch_cfg, ratios, quota):
+    cfg = OmegaConf.create(token_batch_cfg)
+    cfg.algorithm.staleness_threshold = 2
+    cfg.rollout_buffer.token_batch.merge_with(
+        {
+            "teacher_ratios": ratios,
+            "max_inflight_groups": {"math": 3, "tools": 5},
+            "initial_tokens_per_group": 1,
+            "min_tokens_per_group_estimate": 1,
+            "ema_alpha": 1.0,
+            "inflight_estimate_factor": 1.0,
+            "min_teacher_ratio_scale": 0.8,
+            "rebalance_credit": True,
+            "max_credit_ratio": 0.5,
+        }
+    )
+    before = OmegaConf.to_container(cfg)
+    plan = build_distillation_plan(cfg)
+    token_batch = build_token_batch_config(cfg, plan, 4)
+    capacity = {key: 3 * count for key, count in quota.items()}
+    assert token_batch.target_tokens_by_teacher == quota
+    assert sum(quota.values()) == token_batch.target_tokens
+    assert token_batch.max_buffered_tokens_by_teacher == capacity
+    assert token_batch.max_inflight_groups_by_teacher == {"math": 3, "tools": 5}
+    assert (
+        token_batch.initial_tokens_per_group
+        == token_batch.min_tokens_per_group_estimate
+        == 1
+    )
+    assert token_batch.rebalance_credit and token_batch.max_credit_ratio == 0.5
+    assert OmegaConf.to_container(cfg) == before
+    cfg.rollout_buffer.token_batch.max_buffered_tokens = capacity
+    assert build_token_batch_config(cfg, plan, 4) == token_batch
+    cfg.algorithm.staleness_threshold = None
+    cfg.rollout_buffer.token_batch.max_buffered_tokens = 40
+    assert build_token_batch_config(cfg, plan, 4).max_buffered_tokens_by_teacher == {
+        "math": 40,
+        "tools": 40,
+    }
+
+
+@pytest.mark.parametrize(
+    ("section", "key", "value"),
+    [
+        ("algorithm", "group_size", 2),
+        ("algorithm", "group_size", 0),
+        ("algorithm", "n_minibatches", 2),
+        ("algorithm", "n_minibatches", 0),
+        ("algorithm", "n_minibatches", True),
+        ("algorithm", "n_minibatches", 1.0),
+        ("algorithm", "use_valid_token_scale", True),
+        ("algorithm", "use_valid_token_scale", None),
+        ("algorithm", "use_valid_token_scale", 0),
+        ("algorithm", "use_valid_token_scale", []),
+        ("algorithm", "loss_agg_func", "seq-mean-token-mean"),
+        ("algorithm", "loss_scales", [1]),
+        ("algorithm", "staleness_threshold", -1),
+        ("algorithm", "staleness_threshold", True),
+        ("algorithm", "staleness_threshold", 1.5),
+        ("runner", "max_steps", -1),
+        ("runner", "max_steps", 0),
+        ("runner", "max_steps", None),
+        ("runner", "max_steps", 1.5),
+        ("runner", "max_steps", float("inf")),
+        ("runner", "max_steps", True),
+        ("rollout_buffer", "max_inflight_groups", 0),
+        ("rollout_buffer", "max_inflight_groups", None),
+        ("rollout_buffer", "max_inflight_groups", True),
+        ("rollout_buffer", "max_inflight_groups", 8.0),
+        ("token_batch", "target_tokens", 0),
+        ("token_batch", "target_tokens", True),
+        ("token_batch", "target_tokens", 11.0),
+        ("token_batch", "target_tokens", 1),
+        ("token_batch", "teacher_ratios", [1, 1]),
+        ("token_batch", "teacher_ratios", {"math": 1}),
+        ("token_batch", "teacher_ratios", {"math": 1, "other": 1}),
+        ("token_batch", "teacher_ratios", {"math": 0, "tools": 1}),
+        ("token_batch", "teacher_ratios", {"math": True, "tools": 1}),
+        ("token_batch", "teacher_ratios", {"math": float("inf"), "tools": 1}),
+        ("token_batch", "teacher_ratios", {"math": float("nan"), "tools": 1}),
+        ("token_batch", "teacher_ratios", {"math": "1", "tools": 1}),
+        ("token_batch", "max_inflight_groups", 3),
+        ("token_batch", "max_inflight_groups", {"math": 1}),
+        ("token_batch", "max_inflight_groups", {"math": 0, "tools": 2}),
+        ("token_batch", "max_inflight_groups", {"math": 9, "tools": 2}),
+        ("token_batch", "max_inflight_groups", {"math": True, "tools": 2}),
+        ("token_batch", "max_buffered_tokens", 5),
+        ("token_batch", "max_buffered_tokens", True),
+        ("token_batch", "max_buffered_tokens", {"math": 6}),
+        ("token_batch", "max_buffered_tokens", {"math": 6, "tools": 4}),
+        ("token_batch", "max_buffered_tokens", {"math": 6.0, "tools": 5}),
+        ("token_batch", "min_tokens_per_group_estimate", 0),
+        ("token_batch", "min_tokens_per_group_estimate", 1.5),
+        ("token_batch", "initial_tokens_per_group", 255),
+        ("token_batch", "initial_tokens_per_group", 4096.0),
+        ("token_batch", "rebalance_credit", "true"),
+        ("token_batch", "rebalance_credit", 1),
+        *[
+            ("token_batch", name, value)
+            for name in (
+                "ema_alpha",
+                "inflight_estimate_factor",
+                "min_teacher_ratio_scale",
+            )
+            for value in (0, -0.1, 1.1, float("inf"), float("nan"), True, "0.5")
+        ],
+        *[
+            ("token_batch", "max_credit_ratio", value)
+            for value in (-0.1, 0.6, float("inf"), float("nan"), True, "0.5")
+        ],
+    ],
+)
+def test_token_batch_config_rejects_invalid_fields(
+    token_batch_cfg, section, key, value
+):
+    cfg = token_batch_cfg
+    destination = (
+        cfg["rollout_buffer"]["token_batch"]
+        if section == "token_batch"
+        else cfg[section]
+    )
+    destination[key] = value
+    with pytest.raises(ValueError, match=rf"{key}.*found"):
+        build_token_batch_config(cfg, build_distillation_plan(cfg), 2)
+
+
+def test_token_batch_config_requires_supported_plan_and_placement(token_batch_cfg):
+    cfg = token_batch_cfg
+    plan = build_distillation_plan(cfg)
+    for invalid, error in (
+        (replace(plan, enabled=False), "distillation.enabled"),
+        (replace(plan, separate_async=False), "runner.execution_mode"),
+        (replace(plan, need_task_rewards=True), "use_task_rewards"),
+        (replace(plan, teacher_keys=()), "at least one Teacher key"),
+    ):
+        with pytest.raises(ValueError, match=error):
+            build_token_batch_config(cfg, invalid, 2)
+    for invalid in (0, -1, 12):
+        with pytest.raises(ValueError, match="data-parallel size"):
+            build_token_batch_config(cfg, plan, invalid)
+    cfg["algorithm"]["staleness_threshold"] = 1
+    for capacity in (12, {"math": 12, "tools": 9}):
+        cfg["rollout_buffer"]["token_batch"]["max_buffered_tokens"] = capacity
+        with pytest.raises(ValueError, match="must equal.*staleness_threshold"):
+            build_token_batch_config(cfg, plan, 2)
+    cfg["session_server"] = {"enable": True}
+    with pytest.raises(ValueError, match="session_server.enable"):
+        build_token_batch_config(cfg, plan, 2)
+
+
+def test_token_batch_config_breaks_equal_remainders_in_teacher_order(token_batch_cfg):
+    cfg = token_batch_cfg
+    cfg["rollout_buffer"]["token_batch"].update(
+        target_tokens=5, teacher_ratios={"tools": 0.7, "math": 0.3}
+    )
+    token_batch = build_token_batch_config(cfg, build_distillation_plan(cfg), 2)
+    assert token_batch.target_tokens_by_teacher == {"math": 2, "tools": 3}
+
+
+@pytest.fixture
+def token_batch_run_cfg(monkeypatch):
+    from test_placement import create_fake_cluster
+
+    import rlinf.config as config
+
+    cfg = OmegaConf.load(
+        Path(__file__).resolve().parents[2]
+        / "examples/reasoning/config/math/qwen3.5-2b-async-opd-mc4-pg-fsdp2-sglang.yaml"
+    )
+    cfg.cluster.component_placement = {
+        "actor": "0-1",
+        "rollout,reward": "2-3",
+        "teacher_default": "4-5",
+    }
+    cfg.rollout_buffer = {
+        "max_buffered_groups": 1,
+        "token_batch": {"enabled": True, "target_tokens": 31},
+    }
+    cluster = create_fake_cluster(1, 6)
+    monkeypatch.setattr(config, "Cluster", lambda *args, **kwargs: cluster)
+    return cfg
+
+
+@pytest.mark.parametrize("batch_size", [None, 3])
+@pytest.mark.parametrize("max_dropped", [None, 19])
+def test_validate_cfg_derives_token_batch_buffer_limits(
+    token_batch_run_cfg, batch_size, max_dropped
+):
+    from rlinf.config import validate_cfg
+
+    cfg = token_batch_run_cfg
+    cfg.data.rollout_batch_size = batch_size
+    cfg.rollout_buffer.max_dropped_groups_per_step = max_dropped
+    validate_cfg(cfg)
+    assert cfg.rollout_buffer.max_inflight_groups == 10
+    assert cfg.rollout_buffer.max_dropped_groups_per_step == (
+        100 if max_dropped is None else max_dropped
+    )
+    assert cfg.rollout_buffer.max_buffered_groups == 1
+
+
+def test_validate_cfg_warns_using_teacher_token_depth(token_batch_run_cfg, caplog):
+    from rlinf.config import validate_cfg
+
+    cfg = token_batch_run_cfg
+    del cfg.data.rollout_batch_size
+    cfg.rollout_buffer.max_inflight_groups = 7
+    cfg.agentloop.max_actor_accept_staleness = 1
+    validate_cfg(cfg)
+    assert cfg.rollout_buffer.max_inflight_groups == 7
+    assert cfg.rollout_buffer.max_dropped_groups_per_step == 70
+    assert "Teacher 'default'" in caplog.text
+    assert "62 buffered tokens / 31 target tokens" in caplog.text
+
+
+@pytest.fixture
+def megatron_token_batch_run_cfg(token_batch_run_cfg, monkeypatch):
+    from test_placement import create_fake_cluster
+
+    from rlinf import config
+
+    cfg = token_batch_run_cfg
+    megatron_example = OmegaConf.load(
+        Path(__file__).resolve().parents[2]
+        / "examples/agent/searchr1/config/train_qwen2.5_async.yaml"
+    )
+    cfg.actor = megatron_example.actor
+    cfg.actor.model.tensor_model_parallel_size = 2
+    cfg.cluster.component_placement = {
+        "actor": "0-3",
+        "rollout,reward": "4-5",
+        "teacher_default": "6-7",
+    }
+    cfg.algorithm.training_batch_size_per_gpu = 3
+    del cfg.data.rollout_batch_size
+    cluster = create_fake_cluster(1, 8)
+    monkeypatch.setattr(config, "Cluster", lambda *args, **kwargs: cluster)
+    return cfg, cluster
+
+
+def test_validate_cfg_initializes_megatron_token_batch_size(
+    megatron_token_batch_run_cfg, tmp_path
+):
+    pytest.importorskip("megatron.core")
+    pytest.importorskip("megatron.training")
+    from transformers import Qwen3Config
+
+    from rlinf import config
+
+    cfg, _ = megatron_token_batch_run_cfg
+    Qwen3Config(architectures=["Qwen3ForCausalLM"]).save_pretrained(tmp_path)
+    cfg.rollout.model.model_path = str(tmp_path)
+
+    cfg = config.validate_cfg(cfg)
+
+    assert cfg.actor.global_batch_size == cfg.actor.megatron.global_batch_size == 6
+
+
+def test_megatron_token_batch_size_uses_actor_data_parallel_size(
+    megatron_token_batch_run_cfg,
+):
+    from rlinf import config
+    from rlinf.utils.placement import ModelParallelComponentPlacement
+
+    cfg, cluster = megatron_token_batch_run_cfg
+    cfg.actor.micro_batch_size = cfg.algorithm.training_batch_size_per_gpu
+    del cfg.algorithm.use_valid_token_scale
+    placement = ModelParallelComponentPlacement(cfg, cluster)
+    assert config._agent_actor_dp_size(cfg, placement) == 2
+
+    config._validate_async_agent_cfg(cfg, placement, build_distillation_plan(cfg))
+
+    assert cfg.actor.global_batch_size == cfg.actor.megatron.global_batch_size == 6
+    assert cfg.algorithm.use_valid_token_scale is False
+
+
+def test_searchr1_passes_actor_data_parallel_size_to_token_buffer(
+    token_batch_run_cfg, monkeypatch
+):
+    from inspect import unwrap
+    from unittest.mock import Mock
+
+    from test_placement import create_fake_cluster
+
+    from examples.agent.searchr1 import train
+    from rlinf.scheduler import Worker
+    from rlinf.scheduler.worker.worker_group import WorkerGroup
+    from rlinf.workers.rollout_buffer.rollout_buffer_worker import RolloutBufferWorker
+
+    def launch(group, cluster, *, name, placement_strategy):
+        if name == "RolloutBuffer":
+            return RolloutBufferWorker(
+                *group._worker_cls_args, **group._worker_cls_kwargs
+            )
+        return group
+
+    cluster = create_fake_cluster(1, 6)
+    dataset = torch.utils.data.TensorDataset(torch.arange(1))
+    runner = Mock()
+    monkeypatch.setattr(train, "Cluster", lambda **kwargs: cluster)
+    monkeypatch.setattr(train, "get_ma_actor_worker", lambda cfg: Worker)
+    monkeypatch.setattr(train, "get_rollout_backend_worker", lambda cfg: Worker)
+    monkeypatch.setattr(train, "hf_tokenizer", lambda path: None)
+    monkeypatch.setattr(
+        train, "create_reasoning_datasets", lambda cfg, tokenizer: (dataset, None)
+    )
+    monkeypatch.setattr(train, "launch_teacher_workers", lambda *args: Mock())
+    monkeypatch.setattr(train, "AsyncAgentRunner", runner)
+    monkeypatch.setattr(Worker, "__init__", lambda self: None)
+    monkeypatch.setattr(WorkerGroup, "launch", launch)
+
+    unwrap(train.main)(token_batch_run_cfg)
+
+    rollout_buffer = runner.call_args.kwargs["rollout_buffer"]
+    assert rollout_buffer.buffer.actor_dp_size == 2
+
+
+def test_validate_cfg_rejects_token_batch_with_task_rewards(token_batch_run_cfg):
+    from rlinf.config import validate_cfg
+
+    cfg = token_batch_run_cfg
+    cfg.distillation.distillation_loss.use_task_rewards = True
+    with pytest.raises(ValueError, match="use_task_rewards=False, found True"):
+        validate_cfg(cfg)
+
+
+def test_validate_cfg_rejects_bad_token_batch_and_keeps_group_validation(
+    token_batch_run_cfg,
+):
+    from rlinf.config import validate_cfg
+
+    cfg = token_batch_run_cfg
+    cfg.data.rollout_batch_size = 4
+    cfg.rollout_buffer.token_batch.target_tokens = 1
+    with pytest.raises(ValueError, match=r"target_tokens.*data-parallel size \(2\)"):
+        validate_cfg(cfg)
+
+    cfg.rollout_buffer.token_batch.enabled = False
+    with pytest.raises(ValueError, match="max_buffered_groups must equal"):
+        validate_cfg(cfg)
+    cfg.rollout_buffer.max_buffered_groups = 8
+    cfg.rollout_buffer.max_dropped_groups_per_step = None
+    validate_cfg(cfg)
+    assert cfg.rollout_buffer.max_dropped_groups_per_step == 40
+
+
+def test_async_mopd_example_token_batch_config(monkeypatch, tmp_path):
+    from hydra import compose, initialize_config_dir
+    from test_placement import create_fake_cluster
+
+    import rlinf.config as config
+    from rlinf.utils.placement import ModelParallelComponentPlacement
+
+    config_dir = Path(__file__).resolve().parents[2] / "examples/agent/envscaler/config"
+    monkeypatch.setenv("ENVSCALER_ROOT", str(tmp_path))
+    cluster = create_fake_cluster(1, 8)
+    monkeypatch.setattr(config, "Cluster", lambda *args, **kwargs: cluster)
+    with initialize_config_dir(config_dir=str(config_dir), version_base="1.1"):
+        cfg = compose(config_name="train_qwen3_8b_async_mopd_token_batch")
+
+    cfg = config.validate_cfg(cfg)
+    OmegaConf.to_container(cfg, resolve=True, throw_on_missing=True)
+    placement = ModelParallelComponentPlacement(cfg, cluster)
+    dp_size = config._agent_actor_dp_size(cfg, placement)
+    plan = build_distillation_plan(cfg)
+    token_batch = build_token_batch_config(cfg, plan, dp_size)
+
+    assert placement.is_disaggregated and dp_size == 2
+    assert cfg.data.rollout_batch_size is None and cfg.data.shuffle
+    assert cfg.agentloop.task_name == "envscaler_dapo"
+    assert token_batch.target_tokens_by_teacher == {"tooluse": 500_000, "math": 500_000}
+    assert token_batch.max_buffered_tokens_by_teacher == {
+        "tooluse": 2_500_000,
+        "math": 2_500_000,
+    }
+
+
+@pytest.mark.parametrize("token_batch", [True, False])
+def test_envscaler_dapo_dataset_filters_or_builds_equal_batches(tmp_path, token_batch):
+    from types import SimpleNamespace
+
+    from examples.agent.envscaler.train_mopd import EnvScalerDAPODataset
+
+    environments = tmp_path / "environments.json"
+    environments.write_text(
+        json.dumps(
+            {
+                key: {"environment_introduction": prompt, "constraints_rules": []}
+                for key, prompt in {
+                    "short": "short task",
+                    "long": "word " * 100,
+                }.items()
+            }
+        ),
+        encoding="utf-8",
+    )
+    scenarios = tmp_path / "tasks.json"
+    scenarios.write_text(
+        json.dumps([{"task_id": key, "env_id": key} for key in ("short", "long")]),
+        encoding="utf-8",
+    )
+    math = tmp_path / "math.jsonl"
+    math.write_text(
+        "\n".join(
+            json.dumps(
+                {
+                    "prompt": [{"role": "user", "content": f"What is {value} + 1?"}],
+                    "reward_model": {"ground_truth": value + 1},
+                }
+            )
+            for value in (1, 2)
+        ),
+        encoding="utf-8",
+    )
+
+    def encode(text):
+        return [1] * len(text.split())
+
+    tokenizer = SimpleNamespace(
+        is_fast=True,
+        eos_token_id=0,
+        encode=encode,
+        batch_encode_plus=lambda texts: {"input_ids": [encode(text) for text in texts]},
+        apply_chat_template=lambda messages, **kwargs: " ".join(
+            message["content"] for message in messages
+        ),
+    )
+    cfg = OmegaConf.create(
+        {
+            "data": {
+                "environment_path": str(environments),
+                "train_data_paths": [str(scenarios)],
+                "math_data_path": str(math),
+                "max_prompt_length": 64 if token_batch else 128,
+                "apply_chat_template": False,
+                "filter_prompt_by_length": True,
+                "prompt_key": "prompt",
+                "answer_key": "answer",
+                "rollout_batch_size": None if token_batch else 4,
+                "shuffle": False,
+                "seed": 1,
+            },
+            "distillation": {"enabled": True},
+            "runner": {"max_steps": 1},
+            "rollout_buffer": {"token_batch": {"enabled": token_batch}},
+        }
+    )
+
+    dataset = EnvScalerDAPODataset(cfg, tokenizer)
+    rows = [dataset[idx] for idx in range(len(dataset))]
+    assert sorted(row.answer for row in rows if row.meta["data_source"] == "math") == [
+        ["2"],
+        ["3"],
+    ]
+    assert sorted(
+        row.answer["task_id"] for row in rows if row.meta["data_source"] == "tooluse"
+    ) == (["short"] if token_batch else ["long", "short"])
 
 
 if __name__ == "__main__":

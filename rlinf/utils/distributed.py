@@ -57,7 +57,9 @@ parallel_state = _LazyParallelState()
 
 
 def balance_rollout_groups(
-    results: list["DynamicRolloutResult"], dp_group: ProcessGroup
+    results: list["DynamicRolloutResult"],
+    dp_group: ProcessGroup,
+    equal_size: bool = True,
 ) -> list["DynamicRolloutResult"]:
     """Redistribute complete, real-length question groups before model broadcast.
 
@@ -66,9 +68,10 @@ def balance_rollout_groups(
 
     Args:
         results: Complete CPU question groups received by this DP data-I/O rank.
-            Counts may differ by rank; the global count must be divisible by
-            the DP world size and provide at least one group per rank.
+            Counts may differ by rank and must provide at least one group per rank in total.
         dp_group: Process group connecting the DP data-I/O ranks.
+        equal_size: Require the same number of output groups on each rank.
+            This requires the global group count to be divisible by the DP world size.
 
     Returns:
         The complete groups assigned to this rank, in partition order.
@@ -83,7 +86,7 @@ def balance_rollout_groups(
     costs = [None] * world_size
     torch.distributed.all_gather_object(costs, local_costs, group=dp_group)
     partitions = get_seqlen_balanced_partitions(
-        sum(costs, []), k_partitions=world_size, equal_size=True
+        sum(costs, []), k_partitions=world_size, equal_size=equal_size
     )
     start_idx = sum(len(rank_costs) for rank_costs in costs[:rank])
     destination = {

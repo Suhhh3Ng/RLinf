@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
 from uuid import uuid4
 
 import torch
@@ -32,6 +33,9 @@ from rlinf.data.schema.distillation import (
 
 from .backend import tokenizer_vocab_mapping, validate_student_vocab
 from .client import TeacherClient
+
+if TYPE_CHECKING:
+    from rlinf.workers.agent.agent_loop import AgentLoopOutput
 
 
 def student_head_size(cfg: DictConfig) -> int:
@@ -177,65 +181,89 @@ class RolloutTeacherScorer:
         tainted = set()
         previous = None
         for turn in turns:
-            parents = turn.training_dependencies
-            if parents is None:
-                parents = () if previous is None else (previous,)
-            if any(id(parent) in tainted for parent in parents) or (
-                previous is not None
-                and valid_response_length(turn.prompt_ids, self.vocab_size)
-                != len(turn.prompt_ids)
-            ):
-                tainted.add(id(turn))
-                turn.extra_fields["not_training"] = True
-            else:
-                self.validate_prompt(turn.prompt_ids)
-                length = valid_response_length(turn.response_ids, self.vocab_size)
-                if length < len(turn.response_ids):
-                    tainted.add(id(turn))
-                    turn.distillation_truncated = True
-                    turn.is_end = False
-                    turn.response_ids = turn.response_ids[:length]
-                    turn.response_text = self.tokenizer.decode(turn.response_ids)
-                    for key in (
-                        "response_mask",
-                        "response_logprobs",
-                        "response_topk_token_ids",
-                        "response_mc_samples",
-                    ):
-                        value = getattr(turn, key)
-                        if value is not None:
-                            setattr(turn, key, value[:length])
-                    if dynamic and not length:
-                        turn.extra_fields["not_training"] = True
+            self._prepare_agent_turn(turn, previous, tainted, dynamic=dynamic)
             previous = turn
 
-        async def score_turn(index, turn):
-            if turn.extra_fields.get("not_training", False):
-                return
-            mask = [False] * len(turn.prompt_ids) + list(
-                turn.response_mask
-                if turn.response_mask is not None
-                else [True] * len(turn.response_ids)
+        await asyncio.gather(
+            *(
+                self._score_agent_turn(index, turn, context)
+                for index, turn in enumerate(turns)
+                if not turn.extra_fields.get("not_training", False)
             )
-            selected = None
-            if self.plan.need_rollout_topk:
-                selected = self.align_selected_ids(
-                    len(turn.prompt_ids),
-                    len(turn.response_ids),
-                    turn.response_topk_token_ids,
-                )
-            turn.teacher_targets = await self._score(
-                turn.prompt_ids + turn.response_ids,
-                mask,
-                selected,
-                prompt_length=len(turn.prompt_ids),
-                context=context,
-                turn_index=index,
-                mc_samples=turn.response_mc_samples if self.plan.mc_k > 1 else None,
-            )
-
-        await asyncio.gather(*(score_turn(i, turn) for i, turn in enumerate(turns)))
+        )
         return output
+
+    def _prepare_agent_turn(
+        self,
+        turn: AgentLoopOutput,
+        previous: AgentLoopOutput | None,
+        tainted: set[int],
+        *,
+        dynamic: bool,
+    ) -> None:
+        parents = turn.training_dependencies
+        if parents is None:
+            parents = () if previous is None else (previous,)
+        if any(id(parent) in tainted for parent in parents) or (
+            previous is not None
+            and valid_response_length(turn.prompt_ids, self.vocab_size)
+            != len(turn.prompt_ids)
+        ):
+            tainted.add(id(turn))
+            turn.extra_fields["not_training"] = True
+            return
+
+        self.validate_prompt(turn.prompt_ids)
+        length = valid_response_length(turn.response_ids, self.vocab_size)
+        if length < len(turn.response_ids):
+            tainted.add(id(turn))
+            turn.distillation_truncated = True
+            turn.is_end = False
+            turn.response_ids = turn.response_ids[:length]
+            turn.response_text = self.tokenizer.decode(turn.response_ids)
+            for key in (
+                "response_mask",
+                "response_logprobs",
+                "response_topk_token_ids",
+                "response_mc_samples",
+            ):
+                value = getattr(turn, key)
+                if value is not None:
+                    setattr(turn, key, value[:length])
+            if dynamic and not length:
+                turn.extra_fields["not_training"] = True
+
+    async def _score_agent_turn(
+        self,
+        index: int,
+        turn: AgentLoopOutput,
+        context: SampleContext | None,
+        *,
+        cancel_with_caller: bool = False,
+    ) -> AgentLoopOutput:
+        prompt_length = len(turn.prompt_ids)
+        response_length = len(turn.response_ids)
+        mask = [False] * prompt_length + list(
+            turn.response_mask
+            if turn.response_mask is not None
+            else [True] * response_length
+        )
+        selected = None
+        if self.plan.need_rollout_topk:
+            selected = self.align_selected_ids(
+                prompt_length, response_length, turn.response_topk_token_ids
+            )
+        turn.teacher_targets = await self._score(
+            turn.prompt_ids + turn.response_ids,
+            mask,
+            selected,
+            prompt_length=prompt_length,
+            context=context,
+            turn_index=index,
+            mc_samples=turn.response_mc_samples if self.plan.mc_k > 1 else None,
+            cancel_with_caller=cancel_with_caller,
+        )
+        return turn
 
     def align_selected_ids(
         self,
@@ -253,7 +281,16 @@ class RolloutTeacherScorer:
         )
 
     async def _score(
-        self, ids, mask, selected, *, prompt_length, context, mc_samples=None, **kwargs
+        self,
+        ids,
+        mask,
+        selected,
+        *,
+        prompt_length,
+        context,
+        mc_samples=None,
+        cancel_with_caller: bool = False,
+        **kwargs,
     ):
         behavior = None
         if self.plan.mc_k > 1:
@@ -282,7 +319,9 @@ class RolloutTeacherScorer:
             ids, mask, selected_token_ids=selected, context=context, **kwargs
         )
         if any(mask):
-            target = await self.client.score(request)
+            target = await self.client.score(
+                request, cancel_with_caller=cancel_with_caller
+            )
         else:
             # Dense rollout keeps the original group size for task advantages.
             # Empty rows have no target positions and require no engine request.
@@ -338,3 +377,40 @@ class RolloutTeacherScorer:
     async def close(self):
         """Release local client connections."""
         await self.client.close()
+
+
+class StreamingEpisodeTeacherScorer:
+    """Prepare turns in episode order and score them concurrently."""
+
+    def __init__(
+        self,
+        scorer: RolloutTeacherScorer,
+        context: SampleContext | None = None,
+        dynamic: bool = True,
+    ) -> None:
+        self.scorer = scorer
+        self.context = context
+        self.dynamic = dynamic
+        self.tainted: set[int] = set()
+        self.previous_turn: AgentLoopOutput | None = None
+        self.turn_index = 0
+
+    def prepare_turn(self, turn: AgentLoopOutput) -> tuple[int, bool]:
+        """Validate the next turn and return its index and training eligibility."""
+        index = self.turn_index
+        self.turn_index += 1
+        self.scorer._prepare_agent_turn(
+            turn, self.previous_turn, self.tainted, dynamic=self.dynamic
+        )
+        if self.dynamic and not turn.response_ids:
+            turn.extra_fields["not_training"] = True
+        self.previous_turn = turn
+        return index, not turn.extra_fields.get("not_training", False)
+
+    async def score_prepared_turn(
+        self, index: int, turn: AgentLoopOutput
+    ) -> AgentLoopOutput:
+        """Attach Teacher targets to a trainable turn returned by preparation."""
+        return await self.scorer._score_agent_turn(
+            index, turn, self.context, cancel_with_caller=True
+        )

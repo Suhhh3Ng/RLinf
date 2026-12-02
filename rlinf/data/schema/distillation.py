@@ -14,7 +14,7 @@
 
 """Teacher scoring contracts aligned to predicted token positions."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal
 
 import torch
@@ -281,6 +281,51 @@ class TeacherTargets:
     def teacher_index(self) -> int:
         """Return the run-wide model index, defaulting to zero for legacy single-Teacher targets."""
         return self.context.teacher_index if self.context else 0
+
+    def slice_head(self, end: int) -> "TeacherTargets":
+        """Return views of the target tensors through the exclusive position end.
+
+        Args:
+            end: Number of original token positions to retain.
+
+        Raises:
+            ValueError: The retained length is outside the sequence.
+        """
+        length = self.logprobs.shape[0]
+        if type(end) is not int or not 0 < end <= length:
+            raise ValueError(
+                f"Expected a target slice end in [1, {length}], found {end!r}."
+            )
+        return replace(
+            self,
+            logprobs=self.logprobs[:end],
+            valid_mask=self.valid_mask[:end],
+            token_ids=self.token_ids[:end] if self.token_ids is not None else None,
+            behavior_logprobs=self.behavior_logprobs[:end]
+            if self.behavior_logprobs is not None
+            else None,
+            teacher_padding_logprob=self.teacher_padding_logprob[:end]
+            if self.teacher_padding_logprob is not None
+            else None,
+        )
+
+    def mask_prefix(self, prefix_len: int) -> "TeacherTargets":
+        """Mask the first prefix_len positions and share the original scores.
+
+        Args:
+            prefix_len: Number of original token positions to invalidate.
+
+        Raises:
+            ValueError: The prefix length is outside the sequence.
+        """
+        length = self.valid_mask.shape[0]
+        if type(prefix_len) is not int or not 0 <= prefix_len <= length:
+            raise ValueError(
+                f"Expected a target prefix length in [0, {length}], found {prefix_len!r}."
+            )
+        mask = self.valid_mask.clone()
+        mask[:prefix_len] = False
+        return replace(self, valid_mask=mask)
 
     def validate(
         self,

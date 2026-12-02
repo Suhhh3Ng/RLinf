@@ -21,7 +21,7 @@ from omegaconf.omegaconf import OmegaConf
 from rlinf.agents.searchr1.search_tool_worker import SearchToolWorker
 from rlinf.agents.searchr1.searchr1_agent_loop import Searchr1AgentLoopWorker
 from rlinf.algorithms.distillation.config import build_distillation_plan
-from rlinf.config import validate_cfg
+from rlinf.config import _agent_actor_dp_size, validate_cfg
 from rlinf.data.datasets.reasoning import create_reasoning_datasets
 from rlinf.models.tokenization.hf import hf_tokenizer
 from rlinf.runners.agent_ppo_runner import AgentPPORunner
@@ -35,7 +35,6 @@ from rlinf.utils.placement import (
 from rlinf.utils.utils import output_redirector
 from rlinf.workers.actor import get_ma_actor_worker
 from rlinf.workers.agent.tool_worker import ToolWorkerInfo
-from rlinf.workers.critic.ma_megatron_critic_worker import MAMegatronCritic
 from rlinf.workers.inference.utils import get_inference_backend_worker
 from rlinf.workers.rollout.utils import get_rollout_backend_worker
 from rlinf.workers.rollout_buffer.rollout_buffer_worker import RolloutBufferWorker
@@ -145,6 +144,8 @@ def main(cfg) -> None:
 
     critic_group = None
     if cfg.critic.get("use_critic_model", False):
+        from rlinf.workers.critic.ma_megatron_critic_worker import MAMegatronCritic
+
         critic_group = MAMegatronCritic.create_group(cfg, component_placement).launch(
             cluster,
             name=cfg.critic.group_name,
@@ -183,7 +184,10 @@ def main(cfg) -> None:
     if use_async_runner:
         # The buffer worker owns the dataloader and the admission budget;
         # one instance on the head node, like the search tool worker.
-        rollout_buffer = RolloutBufferWorker.create_group(cfg, train_ds).launch(
+        actor_dp_size = _agent_actor_dp_size(cfg, component_placement)
+        rollout_buffer = RolloutBufferWorker.create_group(
+            cfg, train_ds, actor_dp_size=actor_dp_size
+        ).launch(
             cluster,
             name="RolloutBuffer",
             placement_strategy=singleton_tool_placement,

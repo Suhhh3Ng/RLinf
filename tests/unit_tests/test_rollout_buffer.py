@@ -24,6 +24,7 @@ import asyncio
 import os
 import tempfile
 import threading
+from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest import mock
 
@@ -34,6 +35,13 @@ from torch.utils.data import Dataset
 
 from rlinf.data.datasets.common.item import DatasetItem
 from rlinf.data.schema import DiscardedGroup, GroupMetadata, PayloadRef
+from rlinf.data.schema.distillation import TeacherTargets
+from rlinf.data.schema.reasoning_results import (
+    DynamicRolloutResult,
+    GroupCompleted,
+    RolloutBatchShard,
+    StreamedTurnResult,
+)
 from rlinf.scheduler import Worker
 from rlinf.workers.rollout_buffer.rollout_buffer_worker import (
     RolloutBuffer,
@@ -270,6 +278,44 @@ def test_async_epoch_counts_prompt_groups():
     assert [
         idx for batch in buffer.dataloader for idx in batch["idx"].tolist()
     ] == list(range(8))
+
+
+def test_async_token_batch_steps_and_checkpoint_use_buffer(tmp_path):
+    from rlinf.runners.async_agent_runner import AsyncAgentRunner
+
+    cfg = _token_cfg()
+    cfg.runner.max_epochs = 1
+    checkpoint = tmp_path / "global_step_4"
+    (checkpoint / "data").mkdir(parents=True)
+    torch.save({"teacher_states": {}}, checkpoint / "data/data.pt")
+    cfg.runner.resume_dir = str(checkpoint)
+    dataset = _TeacherDataset()
+    runner = object.__new__(AsyncAgentRunner)
+    runner.cfg = cfg
+
+    runner._build_dataloader(dataset, None)
+    runner._set_max_steps()
+
+    assert runner.train_dataset is dataset
+    assert runner.val_dataset is None
+    assert runner.train_dataloader is None and runner.val_dataloader is None
+    assert runner.max_steps == cfg.runner.max_steps == 5
+
+    runner.actor = mock.Mock()
+    runner.agent_loop = mock.Mock()
+    runner.rollout_buffer = mock.Mock()
+    runner.teacher_runtime = mock.Mock()
+    runner.reward = runner.critic = None
+    runner.has_dedicated_actor_inference = False
+    runner.init_actor_critic_workers()
+
+    assert runner.global_steps == 4
+    runner.rollout_buffer.load_checkpoint.assert_called_once_with(
+        str(checkpoint / "data"),
+        start_step=4,
+        distillation_manifest=runner.teacher_runtime.manifest,
+    )
+    runner.actor.load_checkpoint.assert_called_once_with(str(checkpoint / "actor"))
 
 
 class TestAdmissionByCapacity:
@@ -1766,3 +1812,815 @@ def test_real_length_groups_keep_versions_through_buffer_release():
         assert actual.task_name == "searchr1"
         assert actual.group_metadata().earliest_version == actual.version_start[0]
         assert list(map(len, actual.to_actor_batch()["advantages"])) == [3, 6]
+
+
+class _TeacherDataset(_ToyDataset):
+    def __init__(self, keys=("math", "tooluse")):
+        super().__init__(len(keys))
+        self.keys = keys
+        self.fetched = []
+
+    def route_metadata(self, idx):
+        return {"subject": self.keys[idx]}
+
+    def __getitem__(self, idx):
+        self.fetched.append(idx)
+        item = super().__getitem__(idx)
+        item.meta = self.route_metadata(idx)
+        return item
+
+
+def _token_cfg(
+    *,
+    target=8,
+    teachers=("math", "tooluse"),
+    inflight=4,
+    staleness=None,
+    max_dropped=1000,
+    shuffle=False,
+    **token_settings,
+):
+    cfg = _cfg(
+        max_inflight_groups=inflight,
+        max_actor_accept_staleness=staleness,
+        max_dropped_groups_per_step=max_dropped,
+        shuffle=shuffle,
+        task_name="reasoning",
+    )
+    del cfg.rollout_buffer.max_buffered_groups
+    del cfg.data.rollout_batch_size
+    cfg.runner.execution_mode = "separate_async"
+    cfg.runner.max_steps = 5
+    cfg.algorithm.group_size = 1
+    cfg.algorithm.n_minibatches = 1
+    cfg.algorithm.loss_agg_func = "token-mean"
+    cfg.distillation = {
+        "enabled": True,
+        "teacher_key": "subject",
+        "teacher_models": {key: {"model_path": key} for key in teachers},
+        "distillation_loss": {"use_task_rewards": False},
+    }
+    cfg.rollout_buffer.token_batch = {
+        "enabled": True,
+        "target_tokens": target,
+        "initial_tokens_per_group": 2,
+        "inflight_estimate_factor": 1.0,
+        "min_tokens_per_group_estimate": 1,
+        **token_settings,
+    }
+    return cfg
+
+
+def _token_worker(cfg, dataset=None, actor_dp_size=1):
+    if dataset is None:
+        dataset = _TeacherDataset()
+    with mock.patch.object(Worker, "__init__", return_value=None):
+        worker = RolloutBufferWorker(cfg, dataset, actor_dp_size)
+    worker.log_info = mock.MagicMock()
+    worker._rollout_channel = _QueueChannel()
+    return worker
+
+
+@asynccontextmanager
+async def _token_pipeline(worker):
+    outputs = _QueueChannel()
+    requests = _QueueChannel()
+    resident = asyncio.create_task(
+        worker.run_continuously(outputs, requests, worker._rollout_channel)
+    )
+    try:
+        yield outputs, requests
+    finally:
+        await worker.stop()
+        await asyncio.wait_for(resident, timeout=5)
+
+
+async def _take(channel):
+    return await asyncio.wait_for(channel.get(async_op=True).async_wait(), timeout=5)
+
+
+def _scored_turn(
+    group_id, teacher, tokens, *, version=0, prompt=1, end=True, mask=None
+):
+    ids = list(range(prompt + tokens))
+    return DynamicRolloutResult(
+        group_id=group_id,
+        group_size=1,
+        num_sequence=1,
+        idx_to_traj=[0],
+        input_ids=[ids],
+        prompt_lengths=[prompt],
+        response_lengths=[tokens],
+        is_end=[end],
+        rollout_logprobs=[[-0.5] * tokens],
+        version_start=[version] if version is not None else None,
+        version_end=[version] if version is not None else None,
+        teacher_targets=[
+            TeacherTargets(
+                request_id=f"{group_id}/{prompt}",
+                teacher_key=teacher,
+                model_fingerprint=teacher,
+                target_format="sampled",
+                student_policy_version=None,
+                token_ids=torch.tensor(ids).unsqueeze(-1),
+                logprobs=torch.full((len(ids), 1), -0.5),
+                valid_mask=torch.tensor(
+                    [False] * prompt + ([True] * tokens if mask is None else mask)
+                ),
+            )
+        ],
+    )
+
+
+def _issue_token_group(worker, teacher, sample_idx=0):
+    return worker.buffer.issue_group(sample_idx, worker.task_name, teacher_key=teacher)[
+        0
+    ]
+
+
+def _stream(result, turn_index=0):
+    return StreamedTurnResult(
+        group_id=result.group_id, turn_index=turn_index, result=result
+    )
+
+
+def _request_teacher(request):
+    return request.sample_contexts[0][0].teacher_key
+
+
+class TestTokenBatch:
+    def test_requires_explicit_actor_dp_size(self):
+        cfg = _token_cfg()
+        dataset = _TeacherDataset()
+        error = r"Token-batch mode requires an explicit actor_dp_size >= 1, got None\."
+        with pytest.raises(ValueError, match=error):
+            RolloutBuffer(cfg, dataset)
+        with (
+            mock.patch.object(Worker, "__init__", return_value=None),
+            pytest.raises(ValueError, match=error),
+        ):
+            RolloutBufferWorker(cfg, dataset)
+
+    @pytest.mark.parametrize("tool_limit", [3, 4])
+    def test_admission_uses_lowest_fill_ratio_and_shares_slots(self, tool_limit):
+        async def run():
+            dataset = _TeacherDataset()
+            worker = _token_worker(
+                _token_cfg(
+                    teacher_ratios={"math": 3, "tooluse": 5},
+                    max_buffered_tokens={"math": 4, "tooluse": 100},
+                    max_inflight_groups={"math": 4, "tooluse": tool_limit},
+                ),
+                dataset,
+            )
+            assert dataset.fetched == []
+            async with _token_pipeline(worker) as (outputs, requests):
+                initial = [await _take(requests) for _ in range(4)]
+                assert [_request_teacher(r) for r in initial] == [
+                    "math",
+                    "tooluse",
+                    "tooluse",
+                    "math",
+                ]
+                for request in initial:
+                    context = request.sample_contexts[0][0]
+                    assert request.group_ids == [int(context.group_id, 16)]
+                    assert request.task_names == ["reasoning"]
+                    assert (
+                        worker.buffer.group_teachers[request.group_ids[0]]
+                        == context.teacher_key
+                    )
+                await asyncio.sleep(0)
+                assert dataset.fetched == [0, 1, 1, 0]
+                assert (await worker.get_metrics())["admission_wait_inflight_limit"] > 0
+
+                outputs.put(_scored_turn(initial[0].group_ids[0], "math", 4))
+                outputs.put(
+                    DiscardedGroup(group_id=initial[3].group_ids[0], reason="task_rule")
+                )
+                for _ in range(tool_limit - 2):
+                    assert _request_teacher(await _take(requests)) == "tooluse"
+                metrics = await worker.get_metrics()
+                assert metrics["inflight_groups"] == tool_limit
+                assert metrics["math/inflight_groups"] == 0
+                assert metrics["math/buffered_tokens"] == 4
+                assert metrics["dropped_task_rule"] == 1
+                assert metrics["tooluse/inflight_groups"] == tool_limit
+                assert requests._queue.empty()
+                assert worker.buffer.num_samples_fetched == tool_limit + 2
+
+        asyncio.run(run())
+
+    def test_streaming_conserves_supply_and_short_group_refills_while_other_runs(self):
+        async def run():
+            worker = _token_worker(
+                _token_cfg(
+                    target=5,
+                    teachers=("math",),
+                    max_buffered_tokens=6,
+                    initial_tokens_per_group=10,
+                    inflight_estimate_factor=0.5,
+                    ema_alpha=1.0,
+                ),
+                _ToyDataset(1),
+            )
+            async with _token_pipeline(worker) as (outputs, requests):
+                first, straggler = [
+                    (await _take(requests)).group_ids[0] for _ in range(2)
+                ]
+                before = await worker.get_metrics()
+                assert before["math/est_inflight_tokens"] == 10
+                outputs.put(
+                    _stream(_scored_turn(first, "math", 3, mask=[False, True, False]))
+                )
+                await asyncio.sleep(0)
+                mid = await worker.get_metrics()
+                assert mid["math/buffered_tokens"] == 1
+                assert mid["math/est_inflight_tokens"] == 9
+                assert mid["math/inflight_groups"] == 2
+                assert requests._queue.empty()
+
+                outputs.put(GroupCompleted(group_id=first, num_emitted_turns=1))
+                for _ in range(3):
+                    await _take(requests)
+                metrics = await worker.get_metrics()
+                assert metrics["math/ema_tokens_per_group"] == 1
+                assert metrics["math/inflight_groups"] == 4
+                assert metrics["math/est_inflight_tokens"] == 2
+                assert straggler in worker.buffer.group_teachers
+                assert first not in worker.buffer.group_tasks
+                outputs.put(_stream(_scored_turn(straggler, "math", 2)))
+                await asyncio.sleep(0)
+                metrics = await worker.get_metrics()
+                assert metrics["math/buffered_tokens"] == 3
+                assert metrics["math/est_inflight_tokens"] == 1.5
+
+        asyncio.run(run())
+
+    def test_empty_teacher_refills_while_actor_holds_full_budget(self):
+        async def run():
+            worker = _token_worker(
+                _token_cfg(
+                    target=4,
+                    teachers=("math",),
+                    max_buffered_tokens=4,
+                    initial_tokens_per_group=100,
+                    ema_alpha=0.1,
+                ),
+                _ToyDataset(1),
+            )
+            await worker.set_loaded_versions({0: 2, 1: 2})
+            async with _token_pipeline(worker) as (outputs, requests):
+                first = (await _take(requests)).group_ids[0]
+                await worker.release_batch(version=2)
+                outputs.put(_scored_turn(first, "math", 4, version=2))
+                shard = await _take(worker._rollout_channel)
+                assert [r.group_id for r in shard.results] == [first]
+                second = (await _take(requests)).group_ids[0]
+                state = worker.buffer.teacher_states["math"]
+                assert state.training_tokens == 4
+                assert state.active_group_emitted_tokens == {second: 0}
+                assert state.ema_tokens_per_group > state.training_tokens
+                await worker.set_loaded_versions({0: 3, 1: 2})
+                assert state.training_tokens == 4
+                await worker.set_loaded_versions({0: 3, 1: 3})
+                assert state.training_tokens == 0
+
+        asyncio.run(run())
+
+    def test_one_sided_stale_turns_leave_slots_active_until_episode_ends(self):
+        async def run():
+            worker = _token_worker(
+                _token_cfg(
+                    inflight=2,
+                    staleness=0,
+                    max_dropped=4,
+                    max_buffered_tokens=4,
+                    max_inflight_groups={"math": 1, "tooluse": 2},
+                    initial_tokens_per_group=4,
+                )
+            )
+            await worker.set_loaded_versions({0: 3})
+            async with _token_pipeline(worker) as (outputs, requests):
+                math, tool = [(await _take(requests)).group_ids[0] for _ in range(2)]
+                outputs.put(_scored_turn(tool, "tooluse", 4, version=3))
+                await worker.release_batch(version=3)
+                for i in range(4):
+                    for turn_index in range(3):
+                        outputs.put(_stream(_scored_turn(math, "math", 1), turn_index))
+                    await asyncio.sleep(0)
+                    assert worker.buffer.group_teachers == {math: "math"}
+                    assert requests._queue.empty()
+                    assert worker.buffer.teacher_states[
+                        "math"
+                    ].active_group_emitted_tokens == {math: 3}
+                    outputs.put(
+                        GroupCompleted(group_id=math, num_emitted_turns=3)
+                        if i % 2 == 0
+                        else DiscardedGroup(group_id=math, reason="task_rule")
+                    )
+                    request = await _take(requests)
+                    assert _request_teacher(request) == "math"
+                    math = request.group_ids[0]
+
+                outputs.put(_scored_turn(math, "math", 4, version=3))
+                shard = await _take(worker._rollout_channel)
+                assert {r.group_id for r in shard.results} == {math, tool}
+                metrics = await worker.get_metrics()
+                assert metrics["dropped_groups"] == metrics["dropped_stale"] == 4
+                assert metrics["repeatedly_dropped_prompts"] == 1
+                assert worker.buffer.pending_release_version is None
+
+        asyncio.run(run())
+
+    @pytest.mark.parametrize("stale_tail", [False, True])
+    def test_boundary_split_requeues_with_context_and_version(self, stale_tail):
+        async def run():
+            worker = _token_worker(
+                _token_cfg(target=3, teachers=("math",), staleness=0)
+            )
+            await worker.set_loaded_versions({0: 0})
+            first = _issue_token_group(worker, "math")
+            later = _issue_token_group(worker, "math")
+            turn = _scored_turn(first, "math", 8, mask=[True, False] + [True] * 6)
+            worker._receive_token_message(turn)
+            await worker.release_batch(version=0)
+            head = (await _take(worker._rollout_channel)).results[0]
+            state = worker.buffer.teacher_states["math"]
+            group_id, metadata, tail = state.ready_queue[0]
+            assert group_id == first and metadata.earliest_version == 0
+            assert tail.input_ids == turn.input_ids
+            assert tail.prompt_lengths == [5]
+            assert head.input_ids == [turn.input_ids[0][:5]]
+            assert head.total_valid_tokens() == 3 and tail.total_valid_tokens() == 4
+            assert not tail.teacher_targets[0].valid_mask[:5].any()
+            assert state.training_tokens == 3
+            assert (await worker.get_metrics())["math/split_count"] == 1
+            with pytest.raises(RuntimeError, match="finish the previous update"):
+                await worker.release_batch(version=0)
+            assert state.ready_queue[0][2] is tail
+            await worker.finish_skipped_batch()
+            assert state.training_tokens == 0
+            version = int(stale_tail)
+            worker._receive_token_message(
+                _scored_turn(later, "math", 3, version=version)
+            )
+            await worker.release_batch(version=version)
+            shard = await _take(worker._rollout_channel)
+            assert [r.group_id for r in shard.results] == [
+                later if stale_tail else first
+            ]
+            assert state.buffered_tokens == (0 if stale_tail else 4)
+            metrics = await worker.get_metrics()
+            assert metrics.get("dropped_stale", 0) == int(stale_tail)
+            assert metrics["math/released_tokens"] == 3
+            assert metrics["math/released_groups"] == 1
+            assert (await worker.get_metrics())["math/released_tokens"] == 0
+
+        asyncio.run(run())
+
+    def test_boundary_split_uses_the_remaining_turns_sampling_version(self):
+        async def run():
+            worker = _token_worker(
+                _token_cfg(target=3, teachers=("math",), staleness=1)
+            )
+            await worker.set_loaded_versions({0: 1})
+            group_id = _issue_token_group(worker, "math")
+            (result,) = DynamicRolloutResult.coalesce_by_group(
+                [
+                    _scored_turn(group_id, "math", 3, version=0, end=False),
+                    _scored_turn(group_id, "math", 3, version=1, prompt=4),
+                ]
+            )
+            worker._receive_token_message(result)
+
+            await worker.release_batch(version=1)
+            (head,) = worker._rollout_channel.get_nowait().results
+            assert head.version_start == [0]
+
+            await worker.set_loaded_versions({0: 2})
+            await worker.release_batch(version=2)
+            (tail,) = worker._rollout_channel.get_nowait().results
+            assert tail.version_start == [1] and tail.total_valid_tokens() == 3
+            assert (await worker.get_metrics()).get("dropped_stale", 0) == 0
+
+        asyncio.run(run())
+
+    @pytest.mark.parametrize("actor_dp_size", [2, 4])
+    def test_coalesces_same_step_turns_and_balances_nonempty_shards(
+        self, actor_dp_size
+    ):
+        async def run():
+            worker = _token_worker(
+                _token_cfg(target=8, teachers=("math",)), actor_dp_size=actor_dp_size
+            )
+            await worker.set_loaded_versions({0: 0})
+            first = _issue_token_group(worker, "math")
+            worker._receive_token_message(
+                _stream(_scored_turn(first, "math", 2, prompt=4), 1)
+            )
+            worker._receive_token_message(
+                _stream(_scored_turn(first, "math", 2, end=False))
+            )
+            for _ in range(2):
+                group_id = _issue_token_group(worker, "math")
+                worker._receive_token_message(
+                    _scored_turn(group_id, "math", 2, prompt=2)
+                )
+            assert (await worker.get_metrics())["size"] == 3
+            await worker.release_batch(version=0)
+            shards = [
+                await _take(worker._rollout_channel) for _ in range(actor_dp_size)
+            ]
+            assert all(
+                isinstance(shard, RolloutBatchShard) and shard.results
+                for shard in shards
+            )
+            assert worker._rollout_channel._queue.empty()
+            results = [result for shard in shards for result in shard.results]
+            assert sum(r.total_valid_tokens() for r in results) == 8
+            first_group = [r for r in results if r.group_id == first]
+            if actor_dp_size == 2:
+                assert len(results) == 3
+                assert len(first_group) == 1
+                assert first_group[0].prompt_lengths == [1, 4]
+                assert sorted(
+                    sum(len(ids) for r in s.results for ids in r.input_ids)
+                    for s in shards
+                ) == [8, 9]
+            else:
+                assert len(results) == 4
+                assert len(first_group) == 2
+                assert all(r.total_valid_tokens() == 2 for r in results)
+            metrics = await worker.get_metrics()
+            assert metrics["batch_issue_versions"] == 1
+            assert metrics["batch_oldest_issue_version_ratio"] == 1.0
+            assert metrics["math/released_groups"] == 3
+            assert metrics["math/inflight_groups"] == 1
+            worker._receive_token_message(
+                GroupCompleted(group_id=first, num_emitted_turns=2)
+            )
+            assert (await worker.get_metrics())["math/inflight_groups"] == 0
+
+        asyncio.run(run())
+
+    @pytest.mark.parametrize("rebalance", [False, True])
+    def test_soft_ratio_borrows_and_repays_credit(self, rebalance):
+        async def run():
+            worker = _token_worker(
+                _token_cfg(
+                    target=10,
+                    min_teacher_ratio_scale=0.5,
+                    rebalance_credit=rebalance,
+                    max_credit_ratio=0.5,
+                )
+            )
+
+            def deliver(teacher, tokens):
+                group_id = _issue_token_group(worker, teacher)
+                worker._receive_token_message(_scored_turn(group_id, teacher, tokens))
+
+            async def release():
+                await worker.release_batch(version=0)
+                shard = await _take(worker._rollout_channel)
+                totals = {}
+                for result in shard.results:
+                    key = result.teacher_key()
+                    totals[key] = totals.get(key, 0) + result.total_valid_tokens()
+                return totals
+
+            deliver("math", 1)
+            deliver("tooluse", 9)
+            assert not worker.buffer.can_release()
+            deliver("math", 2)
+            assert await release() == {"math": 3, "tooluse": 7}
+            metrics = await worker.get_metrics()
+            assert metrics["math/released_tokens"] == 3
+            assert metrics["math/credit_tokens"] == (2 if rebalance else 0)
+            assert metrics["tooluse/credit_tokens"] == (-2 if rebalance else 0)
+
+            await worker.finish_skipped_batch()
+            deliver("math", 7)
+            deliver("tooluse", 3)
+            assert await release() == (
+                {"math": 7, "tooluse": 3} if rebalance else {"math": 5, "tooluse": 5}
+            )
+            metrics = await worker.get_metrics()
+            assert (
+                metrics["math/credit_tokens"] == metrics["tooluse/credit_tokens"] == 0
+            )
+
+        asyncio.run(run())
+
+    @pytest.mark.parametrize(
+        "updates",
+        [
+            [
+                ((3, 4, 8), (3, 4, 8), (2, 1, -2)),
+                ((7, 6, 3), (7, 6, 2), (0, 0, 1)),
+                ((2, 6, 6), (2, 6, 7), (2, -1, -1)),
+                ((7, 5, 5), (7, 4, 4), (0, 0, 0)),
+            ],
+            [
+                ((7, 3, 5), (7, 3, 5), (-2, 2, 0)),
+                ((4, 3, 9), (3, 3, 9), (0, 2, -2)),
+                ((4, 7, 5), (5, 7, 3), (0, 0, 0)),
+            ],
+        ],
+        ids=["trim-lowest-credit", "top-up-highest-credit"],
+    )
+    def test_soft_ratio_repays_three_teachers_in_credit_order(self, updates):
+        async def run():
+            teachers = ("math", "tooluse", "code")
+            worker = _token_worker(
+                _token_cfg(
+                    target=15,
+                    teachers=teachers,
+                    min_teacher_ratio_scale=0.5,
+                    rebalance_credit=True,
+                    max_credit_ratio=0.4,
+                ),
+                _TeacherDataset(teachers),
+            )
+            for supply, allocations, credits in updates:
+                for key, tokens in zip(teachers, supply, strict=True):
+                    group_id = _issue_token_group(worker, key)
+                    worker._receive_token_message(_scored_turn(group_id, key, tokens))
+                await worker.release_batch(version=0)
+                shard = worker._rollout_channel.get_nowait()
+                assert (
+                    sum(result.total_valid_tokens() for result in shard.results) == 15
+                )
+                metrics = await worker.get_metrics()
+                assert (
+                    tuple(metrics[f"{key}/released_tokens"] for key in teachers)
+                    == allocations
+                )
+                assert (
+                    tuple(metrics[f"{key}/credit_tokens"] for key in teachers)
+                    == credits
+                )
+                await worker.finish_skipped_batch()
+
+        asyncio.run(run())
+
+    @pytest.mark.parametrize("num_workers", [0, 2])
+    def test_checkpoint_restores_teacher_loaders_rng_counts_and_ledgers(
+        self, tmp_path, num_workers
+    ):
+        cfg = _token_cfg(
+            target=10,
+            shuffle=True,
+            ema_alpha=1,
+            min_teacher_ratio_scale=0.5,
+            rebalance_credit=True,
+            max_credit_ratio=0.5,
+        )
+        cfg.data.num_workers = num_workers
+        keys = ("math", "tooluse") * 5
+        manifest = {"route_field": "subject", "models": {"math": {}, "tooluse": {}}}
+
+        async def run():
+            worker = _token_worker(cfg, _TeacherDataset(keys))
+            for key, count in (("math", 6), ("tooluse", 3)):
+                for _ in range(count):
+                    await worker._next_teacher_batch(key)
+            for key, tokens in (("math", 3), ("tooluse", 7)):
+                group_id = _issue_token_group(worker, key)
+                worker._receive_token_message(_scored_turn(group_id, key, tokens))
+            await worker.release_batch(version=0)
+            await worker.save_checkpoint(tmp_path, manifest)
+            assert (tmp_path / "data.pt").is_file()
+            assert not (tmp_path / "data.pt.tmp").exists()
+
+            restored = _token_worker(cfg, _TeacherDataset(keys))
+            with pytest.raises(ValueError, match="Teacher identities"):
+                await restored.load_checkpoint(
+                    tmp_path, 1, {**manifest, "route_field": "task"}
+                )
+            await restored.load_checkpoint(tmp_path, 1, manifest)
+            assert restored.buffer.num_samples_fetched == 9
+            assert (await restored.get_metrics())["size"] == 0
+            for key, count, ema, credit in (("math", 6, 3, 2), ("tooluse", 3, 7, -2)):
+                state = restored.buffer.teacher_states[key]
+                old_state = worker.buffer.teacher_states[key]
+                assert state.num_samples_fetched == count
+                assert state.ema_tokens_per_group == ema
+                assert state.credit_tokens == credit
+                assert torch.equal(
+                    state.dataloader.sampler.epoch_start_rng_state,
+                    old_state.dataloader.sampler.epoch_start_rng_state,
+                )
+                for _ in range(12):
+                    expected = await worker._next_teacher_batch(key)
+                    actual = await restored._next_teacher_batch(key)
+                    assert actual["idx"].tolist() == expected["idx"].tolist()
+
+        asyncio.run(run())
+
+    def test_partition_falls_back_to_dataset_item_metadata_and_wraps_in_order(self):
+        class DatasetWithoutRouteMetadata(_ToyDataset):
+            def __getitem__(self, idx):
+                item = super().__getitem__(idx)
+                item.meta = {"subject": ("math", "tooluse", "math")[idx]}
+                return item
+
+        async def run():
+            worker = _token_worker(_token_cfg(), DatasetWithoutRouteMetadata(3))
+            for key, expected in (("math", [0, 2, 0, 2, 0]), ("tooluse", [1] * 5)):
+                actual = [
+                    (await worker._next_teacher_batch(key))["idx"].item()
+                    for _ in expected
+                ]
+                assert actual == expected
+                assert worker.buffer.teacher_states[key].num_samples_fetched == 5
+
+        asyncio.run(run())
+
+    @pytest.mark.parametrize(
+        "keys, error",
+        [
+            (("math",), "Teacher 'tooluse'.*found 0"),
+            (("math", "unknown"), "sample 1.*subject.*unknown"),
+        ],
+    )
+    def test_partition_rejects_missing_and_unknown_teachers(self, keys, error):
+        with pytest.raises(ValueError, match=error):
+            _token_worker(_token_cfg(), _TeacherDataset(keys))
+
+    def test_receive_checks_envelope_teacher_scores_and_sampling_version(self):
+        worker = _token_worker(_token_cfg(staleness=0))
+        group_id = _issue_token_group(worker, "math")
+        turn = _scored_turn(group_id, "math", 2)
+        with pytest.raises(ValueError, match="unknown group id"):
+            worker._receive_token_message(
+                _stream(_scored_turn(group_id + 1, "math", 2))
+            )
+        with pytest.raises(
+            ValueError, match="expected Teacher 'math', found 'tooluse'"
+        ):
+            worker._receive_token_message(_stream(_scored_turn(group_id, "tooluse", 2)))
+        with pytest.raises(ValueError, match="sampling version"):
+            worker._receive_token_message(
+                _stream(_scored_turn(group_id, "math", 2, version=None))
+            )
+        turn.teacher_targets = None
+        with pytest.raises(ValueError, match="scored Teacher target"):
+            worker._receive_token_message(_stream(turn))
+        worker._receive_token_message(
+            _stream(_scored_turn(group_id, "math", 2, mask=[False, False]))
+        )
+        state = worker.buffer.teacher_states["math"]
+        assert not state.ready_queue
+        assert state.buffered_tokens == 0
+        assert state.active_group_emitted_tokens == {group_id: 0}
+
+    def test_distinct_stale_groups_count_toward_drop_limit(self):
+        worker = _token_worker(_token_cfg(staleness=0, max_dropped=1))
+        worker.buffer.set_loaded_versions({0: 1})
+        first = _issue_token_group(worker, "math")
+        second = _issue_token_group(worker, "math")
+        worker._receive_token_message(_stream(_scored_turn(first, "math", 1)))
+        worker._receive_token_message(
+            GroupCompleted(group_id=first, num_emitted_turns=1)
+        )
+        with pytest.raises(RuntimeError, match="stale: 2"):
+            worker._receive_token_message(_stream(_scored_turn(second, "math", 1)))
+        assert worker.buffer.group_teachers == {second: "math"}
+
+    def test_stale_completion_after_release_preserves_drop_budget(self):
+        async def run():
+            worker = _token_worker(
+                _token_cfg(target=1, teachers=("math",), staleness=0, max_dropped=1)
+            )
+            await worker.set_loaded_versions({0: 0})
+            stale = _issue_token_group(worker, "math")
+            await worker.set_loaded_versions({0: 1})
+            worker._receive_token_message(_stream(_scored_turn(stale, "math", 1)))
+            assert (await worker.get_metrics())["dropped_stale"] == 1
+
+            fresh = _issue_token_group(worker, "math")
+            worker._receive_token_message(_scored_turn(fresh, "math", 1, version=1))
+            await worker.release_batch(version=1)
+            shard = await _take(worker._rollout_channel)
+            assert [result.group_id for result in shard.results] == [fresh]
+
+            worker._receive_token_message(
+                GroupCompleted(group_id=stale, num_emitted_turns=1)
+            )
+            empty = _issue_token_group(worker, "math")
+            worker._receive_token_message(
+                GroupCompleted(group_id=empty, num_emitted_turns=0)
+            )
+            metrics = await worker.get_metrics()
+            assert metrics["dropped_groups"] == metrics["dropped_empty_tokens"] == 1
+            assert metrics["inflight_groups"] == 0
+
+        asyncio.run(run())
+
+    def test_pruning_another_turn_from_a_counted_group_wakes_admission(self):
+        async def run():
+            worker = _token_worker(
+                _token_cfg(target=3, teachers=("math",), max_buffered_tokens=3)
+            )
+            group_id = _issue_token_group(worker, "math")
+            worker._receive_token_message(_stream(_scored_turn(group_id, "math", 1)))
+            worker._receive_token_message(
+                _stream(_scored_turn(group_id, "math", 3, version=1), turn_index=1)
+            )
+
+            buffer = worker.buffer
+            admission = asyncio.create_task(buffer.wait_for_admission_slot())
+            await asyncio.sleep(0)
+            assert buffer._ongoing_wait_reason == "buffer_full"
+            buffer._prune_stale_turns(1, max_staleness=0, max_dropped=1)
+            await asyncio.sleep(0)
+            assert buffer._ongoing_wait_reason == "buffer_full"
+            assert (await worker.get_metrics())["math/buffered_tokens"] == 3
+
+            buffer._prune_stale_turns(2, max_staleness=0, max_dropped=1)
+            assert await asyncio.wait_for(admission, timeout=5) == "math"
+            metrics = await worker.get_metrics()
+            assert metrics["math/buffered_tokens"] == 0
+            assert metrics.get("dropped_stale", 0) == 0
+
+        asyncio.run(run())
+
+    def test_zero_token_completions_count_toward_drop_limit(self):
+        async def run():
+            worker = _token_worker(_token_cfg(max_dropped=1))
+            first = _issue_token_group(worker, "math")
+            worker._receive_token_message(
+                GroupCompleted(group_id=first, num_emitted_turns=0)
+            )
+            second = _issue_token_group(worker, "math")
+            with pytest.raises(
+                RuntimeError, match="over the limit of 1.*empty_tokens: 2"
+            ):
+                worker._receive_token_message(
+                    _scored_turn(second, "math", 1, mask=[False])
+                )
+            metrics = await worker.get_metrics()
+            assert metrics["dropped_empty_tokens"] == 2
+            assert metrics["inflight_groups"] == 0
+
+        asyncio.run(run())
+
+    @pytest.mark.parametrize("stale_at_receive", [True, False])
+    def test_stale_turns_contribute_to_inflight_estimate_and_ema(
+        self, stale_at_receive
+    ):
+        async def run():
+            worker = _token_worker(
+                _token_cfg(teachers=("math",), staleness=0, ema_alpha=1.0)
+            )
+            await worker.set_loaded_versions({0: int(stale_at_receive)})
+            group_id = _issue_token_group(worker, "math")
+            assert (await worker.get_metrics())["math/est_inflight_tokens"] == 2
+            worker._receive_token_message(_stream(_scored_turn(group_id, "math", 1)))
+            if not stale_at_receive:
+                await worker.release_batch(version=1)
+            metrics = await worker.get_metrics()
+            assert metrics["math/est_inflight_tokens"] == 1
+            assert metrics["math/buffered_tokens"] == 0
+            assert metrics["dropped_stale"] == 1
+
+            worker._receive_token_message(
+                GroupCompleted(group_id=group_id, num_emitted_turns=1)
+            )
+            metrics = await worker.get_metrics()
+            assert metrics["math/ema_tokens_per_group"] == 1
+            assert metrics.get("dropped_empty_tokens", 0) == 0
+
+        asyncio.run(run())
+
+    def test_discard_purges_queued_turns_and_wakes_admission(self):
+        async def run():
+            worker = _token_worker(
+                _token_cfg(target=2, teachers=("math",), max_buffered_tokens=3)
+            )
+            discarded = _issue_token_group(worker, "math")
+            retained = _issue_token_group(worker, "math")
+            worker._receive_token_message(_stream(_scored_turn(discarded, "math", 1)))
+            worker._receive_token_message(_scored_turn(retained, "math", 2))
+            worker._receive_token_message(
+                _stream(_scored_turn(discarded, "math", 1, prompt=2), turn_index=1)
+            )
+            buffer = worker.buffer
+            admission = asyncio.create_task(buffer.wait_for_admission_slot())
+            await asyncio.sleep(0)
+            assert buffer._ongoing_wait_reason == "buffer_full"
+
+            worker._receive_token_message(
+                DiscardedGroup(group_id=discarded, reason="task_rule")
+            )
+            assert await asyncio.wait_for(admission, timeout=5) == "math"
+            metrics = await worker.get_metrics()
+            assert metrics["math/buffered_tokens"] == 2
+            assert metrics["size"] == 1
+            assert metrics["dropped_task_rule"] == 1
+            await worker.release_batch(version=0)
+            (result,) = worker._rollout_channel.get_nowait().results
+            assert result.group_id == retained
+
+        asyncio.run(run())

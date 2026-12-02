@@ -1912,7 +1912,7 @@ def test_pinned_offload_skips_pinning_for_musa_tensors(monkeypatch):
     torch.testing.assert_close(result.as_subclass(torch.Tensor), torch.ones(2))
 
 
-def _balance_groups_process(rank, counts, num_groups, init_file):
+def _balance_groups_process(rank, counts, num_groups, init_file, equal_size=True):
     world_size = len(counts) * num_groups
     dist.init_process_group(
         "gloo",
@@ -1957,8 +1957,12 @@ def _balance_groups_process(rank, counts, num_groups, init_file):
                 )
             )
         snapshots = copy.deepcopy(results)
-        output = balance_rollout_groups(results, dp_group)
-        assert len(output) == total // len(counts)
+        if equal_size:
+            output = balance_rollout_groups(results, dp_group)
+            assert len(output) == total // len(counts)
+        else:
+            output = balance_rollout_groups(results, dp_group, equal_size=False)
+            assert output
         local = {res.extra_fields_group["identity"]: res for res in results}
         for result in output:
             identity = result.extra_fields_group["identity"]
@@ -1990,6 +1994,12 @@ def _balance_groups_process(rank, counts, num_groups, init_file):
         assert sorted(sum(identities, [])) == list(
             range(first_identity, first_identity + total)
         )
+        if not equal_size:
+            assert sorted(map(len, identities)) == [2, 3]
+            assert sorted(sum(23 + 14 * i for i in part) for part in identities) == [
+                125,
+                130,
+            ]
     finally:
         dist.destroy_process_group()
 
@@ -2015,6 +2025,15 @@ def test_balance_complete_rollout_groups(tmp_path, counts, num_groups):
         _balance_groups_process,
         args=(counts, num_groups, str(tmp_path / "rendezvous")),
         nprocs=len(counts) * num_groups,
+        join=True,
+    )
+
+
+def test_balance_rollout_groups_with_unequal_output_counts(tmp_path):
+    mp.spawn(
+        _balance_groups_process,
+        args=((4, 1), 1, str(tmp_path / "rendezvous"), False),
+        nprocs=2,
         join=True,
     )
 

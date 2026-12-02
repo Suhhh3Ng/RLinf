@@ -86,8 +86,16 @@ class EnvScalerRollout:
         prompt_ids: list[int],
         answer: dict,
         generate: Callable[..., Awaitable[dict[str, Any]]],
+        on_turn: Callable[[AgentLoopOutput], Awaitable[None]] | None = None,
     ) -> MultiAgentLoopOutput:
-        """Run one scenario until the environment finishes or the rollout budget expires."""
+        """Run one scenario until the environment finishes or the rollout budget expires.
+
+        Args:
+            prompt_ids: Tokenized scenario instructions.
+            answer: Scenario metadata identifying the environment task.
+            generate: Student generation callback.
+            on_turn: Optional callback invoked before applying each generated action.
+        """
         from envscaler_env.utils.parse_util import parse_action, parse_response
 
         env = self._new_episode(answer)
@@ -145,6 +153,8 @@ class EnvScalerRollout:
                 version_end=generation.get("version_end"),
             )
             turns.append(turn)
+            if on_turn is not None:
+                await on_turn(turn)
             if generation.get("finish_reason") == "length":
                 break
             text = self.tokenizer.decode(ids, skip_special_tokens=False).removesuffix(
@@ -167,7 +177,7 @@ class EnvScalerRollout:
             observation, reward, done, truncated, _ = await asyncio.to_thread(
                 env.step, reply
             )
-            turn.is_end = done
+            turn.is_end = done and not turn.distillation_truncated
             if done or truncated:
                 break
             if not observation["content"] and observation["type"] == "user":
@@ -194,7 +204,9 @@ class EnvScalerAgentLoopWorker(MultiAgentLoopWorker):
         self, prompt_ids: list[int], answer: dict
     ) -> MultiAgentLoopOutput:
         """Generate one independent trajectory for this scenario."""
-        return await self.episodes.run(prompt_ids, answer, self.generate)
+        return await self.episodes.run(
+            prompt_ids, answer, self.generate, on_turn=self.emit_turn
+        )
 
     def gen_extra_fields(
         self, task_results: list[MultiAgentLoopOutput], answer: dict

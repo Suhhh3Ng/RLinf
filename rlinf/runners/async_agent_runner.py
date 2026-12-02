@@ -23,6 +23,7 @@ from omegaconf.dictconfig import DictConfig
 from torch.utils.data import Dataset
 from tqdm import tqdm
 
+from rlinf.algorithms.distillation.config import is_token_batch_enabled
 from rlinf.runners.agent_runner import AgentRunner
 from rlinf.scheduler import Channel
 from rlinf.scheduler import WorkerGroupFuncResult as Handle
@@ -152,6 +153,19 @@ class AsyncAgentRunner(AgentRunner):
     def _train_dataloader_batch_size(self) -> int:
         # The buffer releases exactly one training batch per update.
         return self.cfg.data.rollout_batch_size
+
+    def _build_dataloader(self, train_dataset, val_dataset, collate_fn=None):
+        if is_token_batch_enabled(self.cfg):
+            self.train_dataset, self.val_dataset = train_dataset, val_dataset
+            self.train_dataloader = self.val_dataloader = None
+        else:
+            super()._build_dataloader(train_dataset, val_dataset, collate_fn)
+
+    def _set_max_steps(self):
+        if is_token_batch_enabled(self.cfg):
+            self.max_steps = self.cfg.runner.max_steps
+        else:
+            super()._set_max_steps()
 
     def _rollout_target(self, instance_ids: Optional[set[int]]):
         """The rollout group restricted to `instance_ids` (None = all).
@@ -335,15 +349,8 @@ class AsyncAgentRunner(AgentRunner):
         )
         self.rollout_buffer.save_checkpoint(data_save_path, manifest).wait()
 
-    def _load_buffer_checkpoint(self):
-        """Hand the resume directory to the buffer worker.
-
-        Overrides the base runner's dataloader restore: this runner's own
-        train_dataloader only sizes `max_steps` and is never iterated or
-        checkpointed; the buffer worker's dataloader is the live one.
-        """
-        if self.cfg.runner.resume_dir is None:
-            return
+    def _load_dataloader_checkpoint(self) -> None:
+        """Restore the dataloaders owned by the rollout buffer worker."""
         self.rollout_buffer.load_checkpoint(
             os.path.join(self.cfg.runner.resume_dir, "data"),
             start_step=self.global_steps,
@@ -356,7 +363,6 @@ class AsyncAgentRunner(AgentRunner):
 
     def init_actor_critic_workers(self):
         super().init_actor_critic_workers()
-        self._load_buffer_checkpoint()
         if self.teacher_runtime is not None:
             endpoints = self.teacher_runtime.endpoints
             self.agent_loop.configure_teacher(endpoints, str(self.global_steps)).wait()
@@ -590,9 +596,9 @@ class AsyncAgentRunner(AgentRunner):
                     "dropped_groups"
                 ]
                 for key, value in buffer_metrics.items():
-                    # Per-reason drop counts arrive as dropped_{reason};
-                    # the aggregate above already covered dropped_groups.
-                    if key.startswith("dropped_") and key != "dropped_groups":
+                    if "/" in key or (
+                        key.startswith("dropped_") and key != "dropped_groups"
+                    ):
                         rollout_metrics[f"rollout/buffer/{key}"] = value
                 rollout_metrics["rollout/buffer/repeatedly_dropped_prompts"] = (
                     buffer_metrics["repeatedly_dropped_prompts"]

@@ -23,14 +23,26 @@ skip when those are absent.
 """
 
 import asyncio
+import json
+import sys
 from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
+import torch
 from omegaconf import OmegaConf
 
+from rlinf.agents.envscaler.agent_loop import EnvScalerAgentLoopWorker
 from rlinf.data.schema import DiscardedGroup, DynamicRolloutResult
+from rlinf.data.schema.distillation import (
+    SampleContext,
+    TeacherScoreRequest,
+    TeacherTargets,
+)
+from rlinf.data.schema.reasoning_results import GroupCompleted, StreamedTurnResult
+from rlinf.scheduler import Worker
 from rlinf.workers.agent.agent_loop import (
     AgentLoopOutput,
     AgentLoopWorker,
@@ -39,6 +51,8 @@ from rlinf.workers.agent.agent_loop import (
     MultiAgentLoopWorker,
     ReasoningDistillationWorker,
 )
+from rlinf.workers.teacher.backend import TeacherModelInfo, tokenizer_vocab_mapping
+from rlinf.workers.teacher.client import TeacherEndpoint
 
 
 def test_agent_output_keeps_positional_constructor_order():
@@ -573,6 +587,83 @@ class TestGroupDiscarded:
         asyncio.run(run())
 
 
+def test_envscaler_dapo_token_batch_keeps_scenarios_and_unique_eligible_math(tmp_path):
+    from tokenizers import Tokenizer
+    from tokenizers.models import WordLevel
+    from tokenizers.pre_tokenizers import Whitespace
+    from transformers import PreTrainedTokenizerFast
+
+    from examples.agent.envscaler.train_mopd import EnvScalerDAPODataset
+
+    tokenizer_backend = Tokenizer(
+        WordLevel({"[UNK]": 0, "[EOS]": 1}, unk_token="[UNK]")
+    )
+    tokenizer_backend.pre_tokenizer = Whitespace()
+    tokenizer = PreTrainedTokenizerFast(
+        tokenizer_object=tokenizer_backend,
+        eos_token="[EOS]",
+        chat_template="{{ messages[0]['content'] }}",
+    )
+    metadata = tmp_path / "metadata.json"
+    metadata.write_text(
+        json.dumps(
+            {
+                "env": {
+                    "environment_introduction": "Tool scenario",
+                    "constraints_rules": [],
+                }
+            }
+        )
+    )
+    scenarios = tmp_path / "scenarios.json"
+    scenarios.write_text(
+        json.dumps([{"env_id": "env", "task_id": task_id} for task_id in (1, 2, 3)])
+    )
+    math = tmp_path / "math.jsonl"
+    math.write_text(
+        "\n".join(
+            json.dumps(
+                {
+                    "prompt": [{"role": "user", "content": problem}],
+                    "reward_model": {"ground_truth": answer},
+                }
+            )
+            for problem, answer in (
+                ("1 + 1", "2"),
+                ("1 + 1", "2"),
+                ("2 + 2", "4"),
+                ("long " * 200, "filtered"),
+            )
+        )
+    )
+    cfg = OmegaConf.create(
+        {
+            "data": {
+                "environment_path": str(metadata),
+                "train_data_paths": [str(scenarios)],
+                "math_data_path": str(math),
+                "prompt_key": "prompt",
+                "answer_key": "answer",
+                "max_prompt_length": 128,
+                "apply_chat_template": False,
+                "filter_prompt_by_length": True,
+                "shuffle": True,
+            },
+            "distillation": {"enabled": True},
+            "rollout_buffer": {"token_batch": {"enabled": True}},
+        }
+    )
+
+    dataset = EnvScalerDAPODataset(cfg, tokenizer)
+    answers = {"tooluse": [], "math": []}
+    for index in range(len(dataset)):
+        row = dataset[index]
+        answers[row.meta["data_source"]].append(row.answer)
+
+    assert [answer["task_id"] for answer in answers["tooluse"]] == [1, 2, 3]
+    assert answers["math"] == [["2"], ["4"]]
+
+
 class TestRunnerConstruction:
     """The runner's placement requirement at construction."""
 
@@ -895,6 +986,433 @@ def test_reasoning_distillation_rewards_only_the_retained_prefix():
     assert turn.response_mc_samples == mc_samples[:1]
     assert turn.distillation_truncated is True
     assert turn.is_end is False
+
+
+async def _sampled_teacher_reply(
+    endpoint: TeacherEndpoint, request: TeacherScoreRequest, *, retry: bool
+) -> TeacherTargets:
+    return TeacherTargets(
+        request_id=request.request_id,
+        teacher_key=endpoint.teacher_key,
+        model_fingerprint=endpoint.model_info.model_fingerprint,
+        target_format="sampled",
+        student_policy_version=None,
+        token_ids=torch.tensor(request.input_ids).unsqueeze(-1),
+        logprobs=torch.full((len(request.input_ids), 1), -0.5),
+        valid_mask=torch.tensor(request.response_mask),
+    )
+
+
+@pytest.fixture
+def make_streaming_worker(monkeypatch):
+    def make(
+        worker_cls=MultiAgentLoopWorker, *, enabled=True, score=_sampled_teacher_reply
+    ):
+        cfg = OmegaConf.create(
+            {
+                "runner": {
+                    "task_type": "reasoning",
+                    "execution_mode": "separate_async",
+                    "seq_length": 16,
+                },
+                "data": {"environment_path": "scenarios"},
+                "agentloop": {
+                    "print_outputs": False,
+                    "mode": "non_conversational",
+                    "max_turns": 3,
+                },
+                "algorithm": {
+                    "group_size": 1,
+                    "recompute_logprobs": False,
+                    "sampling_params": {"temperature": 1.0, "max_new_tokens": 4},
+                },
+                "rollout": {
+                    "model": {"model_path": "student", "trust_remote_code": False}
+                },
+                "distillation": {
+                    "enabled": True,
+                    "teacher_models": {
+                        key: {"model_path": key} for key in ("math", "tooluse")
+                    },
+                },
+                "rollout_buffer": {"token_batch": {"enabled": enabled}},
+            }
+        )
+        tokenizer = SimpleNamespace(
+            decode=lambda ids, **kwargs: " ".join(map(str, ids)),
+            encode=lambda text, **kwargs: [1] * int(text),
+            apply_chat_template=lambda messages, **kwargs: str(len(messages)),
+            eos_token="<eos>",
+            get_vocab=lambda: {str(token): token for token in range(8)},
+            get_added_vocab=dict,
+        )
+        with (
+            mock.patch.object(Worker, "__init__"),
+            mock.patch(
+                "rlinf.workers.agent.agent_loop.hf_tokenizer", return_value=tokenizer
+            ),
+        ):
+            worker = worker_cls(cfg, placement=None)
+        monkeypatch.setattr(
+            "rlinf.workers.teacher.scoring.student_head_size", lambda cfg: 8
+        )
+        fingerprint, size = tokenizer_vocab_mapping(tokenizer, 8)
+        info = TeacherModelInfo("teacher", "tokenizer", size, 16, fingerprint, size)
+        worker.configure_teacher(
+            [TeacherEndpoint(f"http://{key}", key, info) for key in ("math", "tooluse")]
+        )
+        monkeypatch.setattr(worker._teacher_scorer.client, "_score_endpoint", score)
+        worker.session_server_client = None
+        worker.generate_input_channel = _QueueChannel()
+        worker.generate_output_channel = _QueueChannel()
+        return worker
+
+    return make
+
+
+def _queue_student_reply(worker, token, version):
+    worker.generate_output_channel.put(
+        {
+            "output_ids": [token],
+            "logprobs": [-1.0],
+            "finish_reason": "stop",
+            "version_start": version,
+            "version_end": version,
+        }
+    )
+
+
+async def _get_stream_record(channel):
+    return await asyncio.wait_for(channel.get(async_op=True).async_wait(), timeout=5)
+
+
+def test_envscaler_streams_scored_turns_before_episode_ends(
+    make_streaming_worker, monkeypatch
+):
+    async def run():
+        loop = asyncio.get_running_loop()
+        step_entered = asyncio.Event()
+        episode_finished = asyncio.Event()
+        release_step = Event()
+        release_final_score = asyncio.Event()
+
+        class Environment:
+            task_items = [{"task_id": "scenario"}]
+
+            def __init__(self, **kwargs):
+                pass
+
+            def reset(self, task_index):
+                self.steps = 0
+                return "initial", {"tools": []}
+
+            def step(self, reply):
+                self.steps += 1
+                if self.steps == 1:
+                    loop.call_soon_threadsafe(step_entered.set)
+                    assert release_step.wait(timeout=5)
+                return (
+                    {"type": "user", "content": "next"},
+                    1.0,
+                    self.steps == 3,
+                    False,
+                    {},
+                )
+
+        class MetricsWorker(EnvScalerAgentLoopWorker):
+            async def run_one_query(self, prompt_ids, answer):
+                self.query_output = await super().run_one_query(prompt_ids, answer)
+                episode_finished.set()
+                return self.query_output
+
+            def get_rollout_metrics(self, result):
+                assert result.is_end == [False, False, True]
+                assert result.rewards == [1.0] * 3
+                assert result.total_valid_tokens() == 3
+                return {"__sum__/turns": result.num_sequence}
+
+        monkeypatch.setitem(
+            sys.modules,
+            "agent.system_prompt_util",
+            SimpleNamespace(
+                conversational_system_prompt="system",
+                non_conversational_system_prompt="system",
+            ),
+        )
+        monkeypatch.setitem(
+            sys.modules,
+            "envscaler_env",
+            SimpleNamespace(
+                EnvScalerConvRLEnv=Environment, EnvScalerNonConvRLEnv=Environment
+            ),
+        )
+        monkeypatch.setitem(
+            sys.modules,
+            "envscaler_env.utils.parse_util",
+            SimpleNamespace(
+                parse_response=lambda text: (True, text),
+                parse_action=lambda reply: (True, {"name": "chat_with_user"}),
+            ),
+        )
+
+        async def score(endpoint, request, *, retry):
+            if request.request_id == "episode/0":
+                await step_entered.wait()
+            if request.request_id == "episode/2":
+                await release_final_score.wait()
+            return await _sampled_teacher_reply(endpoint, request, retry=retry)
+
+        worker = make_streaming_worker(MetricsWorker, score=score)
+        output_channel = _QueueChannel()
+        context = SampleContext("7", "episode", "tooluse", 1)
+        for version, token in enumerate([2, 3, 4]):
+            _queue_student_reply(worker, token, version)
+        group = asyncio.create_task(
+            worker.run_agentloop_rollout_group(
+                [1],
+                {"path": "tasks", "index": 0, "task_id": "scenario"},
+                1,
+                output_channel,
+                group_id=7,
+                task_name="tooluse",
+                sample_contexts=[context],
+            )
+        )
+        try:
+            first = await _get_stream_record(output_channel)
+            assert isinstance(first, StreamedTurnResult)
+            assert (first.group_id, first.turn_index) == (7, 0)
+            assert first.result.task_name == "tooluse"
+            assert first.result.version_start == [0]
+            assert first.result.teacher_targets[0].context == context
+            assert first.result.total_valid_tokens() == 1
+            assert worker.generate_input_channel._queue.qsize() == 1
+            assert not episode_finished.is_set()
+            release_step.set()
+            second = await _get_stream_record(output_channel)
+            assert isinstance(second, StreamedTurnResult) and second.turn_index == 1
+            await asyncio.wait_for(episode_finished.wait(), timeout=5)
+            assert not group.done() and output_channel._queue.empty()
+            release_final_score.set()
+            final = await _get_stream_record(output_channel)
+            assert isinstance(final, StreamedTurnResult) and final.turn_index == 2
+            assert final.result.rewards is None and final.result.is_end == [False]
+            assert final.result.to_actor_batch()["teacher_valid_mask"][0].tolist() == [
+                False
+            ] * 6 + [True]
+            assert await _get_stream_record(output_channel) == GroupCompleted(
+                group_id=7, num_emitted_turns=3
+            )
+            assert await group == {"__sum__/turns": 3}
+            assert all(
+                turn.teacher_targets is None
+                for turn in worker.query_output.single_turn_outputs
+            )
+        finally:
+            release_step.set()
+            group.cancel()
+            await asyncio.gather(group, return_exceptions=True)
+
+    asyncio.run(run())
+
+
+def test_streaming_falls_back_to_finished_reasoning_turn(make_streaming_worker):
+    async def run():
+        worker = make_streaming_worker(ReasoningDistillationWorker)
+        _queue_student_reply(worker, token=2, version=5)
+        channel = _QueueChannel()
+        context = SampleContext("9", "math-sample", "math", 0)
+        assert (
+            await worker.run_agentloop_rollout_group(
+                [1],
+                "answer",
+                1,
+                channel,
+                group_id=9,
+                task_name="math",
+                sample_contexts=[context],
+            )
+            == {}
+        )
+        turn = channel.get_nowait()
+        assert isinstance(turn, StreamedTurnResult)
+        assert (turn.group_id, turn.turn_index) == (9, 0)
+        assert turn.result.input_ids == [[1, 2]]
+        assert turn.result.is_end == [True]
+        assert turn.result.teacher_targets[0].request_id == "math-sample/0"
+        assert channel.get_nowait() == GroupCompleted(group_id=9, num_emitted_turns=1)
+        assert channel._queue.empty()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("prefix", [[], [3]])
+def test_streaming_truncates_oov_turn_and_skips_tainted_descendant(
+    make_streaming_worker, prefix
+):
+    async def run():
+        turns = [
+            AgentLoopOutput([1], [2], response_logprobs=[-1.0]),
+            AgentLoopOutput(
+                [1, 2],
+                prefix + [8, 4],
+                response_logprobs=[-2.0, -3.0, -4.0][: len(prefix) + 2],
+                is_end=True,
+            ),
+            AgentLoopOutput([1, 2, 3], [4], response_logprobs=[-1.0]),
+        ]
+
+        class DefaultLoopWorker(MultiAgentLoopWorker):
+            async def pre_process_query(self, prompt_ids, answer):
+                return prompt_ids, iter(turns)
+
+            async def generate_llm_response(self, generate_context, *args):
+                turn = next(generate_context)
+                return turn is not turns[-1], turn.response_ids, "", turn
+
+            async def generate_tool_response(self, *args):
+                return True, [1]
+
+            async def post_process_query(self, generate_context, output):
+                return output
+
+        worker = make_streaming_worker(DefaultLoopWorker)
+        channel = _QueueChannel()
+        context = SampleContext("3", "oov-sample", "tooluse", 1)
+        await worker.run_agentloop_rollout_group(
+            [1], "answer", 1, channel, group_id=3, sample_contexts=[context]
+        )
+        count = 1 + bool(prefix)
+        streamed = [channel.get_nowait() for _ in range(count)]
+        assert all(isinstance(turn, StreamedTurnResult) for turn in streamed)
+        results = {turn.turn_index: turn.result for turn in streamed}
+        assert set(results) == set(range(count))
+        assert turns[1].distillation_truncated and not turns[1].is_end
+        assert turns[1].response_ids == prefix
+        if prefix:
+            assert results[1].response_lengths == [1]
+            assert results[1].rollout_logprobs == [[-2.0]]
+            assert results[1].teacher_targets[0].valid_mask.tolist() == [
+                False,
+                False,
+                True,
+            ]
+        else:
+            assert turns[1].extra_fields["not_training"]
+        assert turns[2].extra_fields["not_training"]
+        assert channel.get_nowait() == GroupCompleted(
+            group_id=3, num_emitted_turns=count
+        )
+        assert channel._queue.empty()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(
+    "failure", ["discard", "cancel", "teacher", "teacher_during_query"]
+)
+def test_failed_streaming_group_cancels_pending_teacher_dispatch(
+    make_streaming_worker, failure
+):
+    async def run():
+        scoring_started = asyncio.Event()
+        query_interrupted = asyncio.Event()
+        pending = []
+
+        async def score(endpoint, request, *, retry):
+            if request.request_id == "episode/0":
+                pending.append(asyncio.current_task())
+                scoring_started.set()
+                await asyncio.Future()
+            raise RuntimeError("teacher failed")
+
+        worker = make_streaming_worker(score=score)
+
+        async def query(prompt_ids, answer):
+            first = AgentLoopOutput(prompt_ids, [2], response_logprobs=[-1.0])
+            await worker.emit_turn(first)
+            await scoring_started.wait()
+            if failure == "discard":
+                raise GroupDiscarded("scenario failed")
+            if failure == "cancel":
+                await asyncio.Future()
+            second = AgentLoopOutput([1, 2], [3], response_logprobs=[-1.0])
+            if failure == "teacher_during_query":
+                await worker.emit_turn(second)
+                try:
+                    await asyncio.Future()
+                finally:
+                    query_interrupted.set()
+            return MultiAgentLoopOutput([first, second])
+
+        worker.run_one_query = query
+        channel = _QueueChannel()
+        context = SampleContext("7", "episode", "tooluse", 1)
+        group = asyncio.create_task(
+            worker.run_agentloop_rollout_group(
+                [1], "answer", 1, channel, group_id=7, sample_contexts=[context]
+            )
+        )
+        try:
+            await asyncio.wait_for(scoring_started.wait(), timeout=5)
+            if failure == "discard":
+                assert await asyncio.wait_for(group, timeout=5) == {}
+                assert channel.get_nowait() == DiscardedGroup(
+                    group_id=7, reason="scenario failed"
+                )
+            elif failure == "cancel":
+                group.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await asyncio.wait_for(group, timeout=5)
+            else:
+                with pytest.raises(RuntimeError, match="teacher failed"):
+                    await asyncio.wait_for(group, timeout=5)
+                if failure == "teacher_during_query":
+                    assert query_interrupted.is_set()
+            assert len(pending) == 1 and pending[0].cancelled()
+            worker._teacher_scorer.client.begin_step()
+            assert channel._queue.empty()
+        finally:
+            group.cancel()
+            await asyncio.gather(group, return_exceptions=True)
+            await worker.close_teacher()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize(("enabled", "group_id"), [(False, 7), (True, None)])
+def test_turn_emission_is_inactive_without_streaming_group(
+    make_streaming_worker, enabled, group_id
+):
+    async def run():
+        worker = make_streaming_worker(enabled=enabled)
+        channel = _QueueChannel()
+
+        async def query(prompt_ids, answer):
+            turn = AgentLoopOutput(
+                prompt_ids, [2], response_logprobs=[-1.0], reward_score=1.0, is_end=True
+            )
+            await worker.emit_turn(turn)
+            assert turn.teacher_targets is None
+            assert channel._queue.empty()
+            return MultiAgentLoopOutput([turn])
+
+        worker.run_one_query = query
+        context = SampleContext("7", "episode", "tooluse", 1)
+        assert (
+            await worker.run_agentloop_rollout_group(
+                [1], "answer", 1, channel, group_id=group_id, sample_contexts=[context]
+            )
+            == {}
+        )
+        result = channel.get_nowait()
+        assert isinstance(result, DynamicRolloutResult)
+        assert result.group_id == group_id
+        assert result.rewards == [1.0] and result.is_end == [True]
+        assert result.total_valid_tokens() == 1
+        assert channel._queue.empty()
+
+    asyncio.run(run())
 
 
 @pytest.mark.parametrize("agent", ["envscaler", "searchr1"])

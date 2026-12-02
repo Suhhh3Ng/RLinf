@@ -88,8 +88,10 @@ class TeacherClient:
             )
         self._requests.clear()
 
-    async def score(self, request: TeacherScoreRequest) -> TeacherTargets:
-        """Score one request; errors fail the caller instead of dropping samples."""
+    async def score(
+        self, request: TeacherScoreRequest, *, cancel_with_caller: bool = False
+    ) -> TeacherTargets:
+        """Score a request, optionally cancelling its dispatch with the submitting caller."""
         import aiohttp
 
         if self._closed:
@@ -115,31 +117,34 @@ class TeacherClient:
             raise ValueError(f"Conflicting content for request {request.request_id}")
 
         async def dispatch():
-            try:
-                async with self._limits[key], self._total_limit:
-                    first = self._next[key]
-                    self._next[key] += 1
-                    for offset in range(len(replicas)):
-                        endpoint = replicas[(first + offset) % len(replicas)]
-                        try:
-                            return await self._score_endpoint(
-                                endpoint, request, retry=offset > 0
-                            )
-                        except aiohttp.ClientResponseError as error:
-                            if error.status not in {502, 503, 504} or offset + 1 == len(
-                                replicas
-                            ):
-                                raise
-                        except (TimeoutError, aiohttp.ClientConnectionError):
-                            if offset + 1 == len(replicas):
-                                raise
-            finally:
-                self._pending.pop(request.request_id, None)
-                if self._remember_completed:
-                    self._requests[request.request_id] = signature
+            async with self._limits[key], self._total_limit:
+                first = self._next[key]
+                self._next[key] += 1
+                for offset in range(len(replicas)):
+                    endpoint = replicas[(first + offset) % len(replicas)]
+                    try:
+                        return await self._score_endpoint(
+                            endpoint, request, retry=offset > 0
+                        )
+                    except aiohttp.ClientResponseError as error:
+                        if error.status not in {502, 503, 504} or offset + 1 == len(
+                            replicas
+                        ):
+                            raise
+                    except (TimeoutError, aiohttp.ClientConnectionError):
+                        if offset + 1 == len(replicas):
+                            raise
+
+        def forget_pending(_: asyncio.Task) -> None:
+            self._pending.pop(request.request_id)
+            if self._remember_completed:
+                self._requests[request.request_id] = signature
 
         task = asyncio.create_task(dispatch())
         self._pending[request.request_id] = signature, task
+        task.add_done_callback(forget_pending)
+        if cancel_with_caller:
+            return await task
         return await asyncio.shield(task)
 
     async def score_many(

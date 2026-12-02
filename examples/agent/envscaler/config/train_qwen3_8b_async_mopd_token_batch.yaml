@@ -1,0 +1,39 @@
+defaults:
+  - train_qwen3_8b_mopd
+  - _self_
+
+cluster:
+  component_placement:
+    actor: 0-1
+    rollout: 2-5
+    reward: 2-5
+
+runner:
+  execution_mode: separate_async
+  experiment_name: qwen3-8b-envscaler-dapo-mopd-token-batch
+
+algorithm:
+  staleness_threshold: 4
+
+data:
+  rollout_batch_size: null
+  shuffle: true
+
+agentloop:
+  task_name: envscaler_dapo
+
+rollout:
+  sglang:
+    backend_type: server
+
+actor:
+  enable_offload: false
+
+rollout_buffer:
+  token_batch:
+    enabled: true
+    target_tokens: 1000000
+    teacher_ratios:
+      tooluse: 0.5
+      math: 0.5
+    min_teacher_ratio_scale: 1.0

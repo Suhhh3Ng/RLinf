@@ -16,6 +16,8 @@
 
 import math
 from dataclasses import dataclass, field
+from fractions import Fraction
+from types import MappingProxyType
 from typing import Mapping
 
 ALIASES = {"kl": "k1", "mse": "k2", "low_var_kl": "k3"}
@@ -167,6 +169,270 @@ class DistillationPlan:
     need_entropy: bool = False
     use_policy_gradient: bool = False
     teacher_keys: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class TokenBatchConfig:
+    """Token budgets and admission limits for async distillation."""
+
+    enabled: bool = False
+    target_tokens: int = 0
+    target_tokens_by_teacher: Mapping[str, int] = field(default_factory=dict)
+    max_buffered_tokens_by_teacher: Mapping[str, int] = field(default_factory=dict)
+    max_inflight_groups: int = 0
+    max_inflight_groups_by_teacher: Mapping[str, int] = field(default_factory=dict)
+    initial_tokens_per_group: int = 4096
+    ema_alpha: float = 0.1
+    inflight_estimate_factor: float = 0.85
+    min_tokens_per_group_estimate: int = 256
+    min_teacher_ratio_scale: float = 1.0
+    rebalance_credit: bool = False
+    max_credit_ratio: float = 0.25
+
+    def __post_init__(self) -> None:
+        for name in (
+            "target_tokens_by_teacher",
+            "max_buffered_tokens_by_teacher",
+            "max_inflight_groups_by_teacher",
+        ):
+            object.__setattr__(self, name, MappingProxyType(dict(getattr(self, name))))
+
+
+def is_token_batch_enabled(cfg: Mapping) -> bool:
+    """Return whether the rollout buffer releases batches by valid token count."""
+    return bool(
+        ((cfg.get("rollout_buffer") or {}).get("token_batch") or {}).get(
+            "enabled", False
+        )
+    )
+
+
+def _teacher_mapping(value: object, keys: tuple[str, ...], name: str) -> Mapping:
+    if not isinstance(value, Mapping) or value.keys() != set(keys):
+        raise ValueError(
+            f"{name} must map exactly the Teacher keys {keys}, found {value!r}."
+        )
+    return value
+
+
+def _allocate_teacher_tokens(
+    total: int, ratios: Mapping[str, Fraction]
+) -> dict[str, int]:
+    remaining = dict(ratios)
+    minimums = {}
+    while True:
+        weight = sum(remaining.values())
+        quotas = {key: total * ratio / weight for key, ratio in remaining.items()}
+        counts = {key: int(quota) for key, quota in quotas.items()}
+        remainder_order = sorted(
+            quotas, key=lambda key: quotas[key] - counts[key], reverse=True
+        )
+        for key in remainder_order[: total - sum(counts.values())]:
+            counts[key] += 1
+        zero_quota_keys = [key for key in counts if counts[key] == 0]
+        if not zero_quota_keys:
+            return {
+                key: minimums[key] if key in minimums else counts[key] for key in ratios
+            }
+        # Reserve the minimum for zero-quota teachers and reapportion the rest.
+        for key in zero_quota_keys:
+            minimums[key] = 1
+            del remaining[key]
+        total -= len(zero_quota_keys)
+
+
+def build_token_batch_config(
+    cfg: Mapping, plan: DistillationPlan, actor_dp_size: int
+) -> TokenBatchConfig:
+    """Resolve token-batch budgets and limits without changing user configuration.
+
+    Args:
+        cfg: Run configuration with the global inflight limit already resolved.
+        plan: Distillation requirements and Teacher keys for the run.
+        actor_dp_size: Number of actor data-parallel ranks.
+
+    Returns:
+        Validated token-batch settings, or disabled defaults.
+
+    Raises:
+        ValueError: The enabled mode has incompatible settings or invalid limits.
+    """
+    if not is_token_batch_enabled(cfg):
+        return TokenBatchConfig()
+
+    algorithm = cfg.get("algorithm", {})
+    runner = cfg.get("runner", {})
+    buffer = cfg["rollout_buffer"]
+    section = buffer["token_batch"]
+    for name, expected, actual in (
+        ("distillation.enabled", True, plan.enabled),
+        (
+            "runner.execution_mode",
+            "separate_async",
+            "separate_async" if plan.separate_async else "sync",
+        ),
+        ("distillation_loss.use_task_rewards", False, plan.need_task_rewards),
+        ("algorithm.group_size", 1, algorithm.get("group_size")),
+        ("algorithm.loss_agg_func", "token-mean", algorithm.get("loss_agg_func")),
+        (
+            "session_server.enable",
+            False,
+            (cfg.get("session_server") or {}).get("enable", False),
+        ),
+    ):
+        if actual != expected:
+            raise ValueError(
+                f"Token batching requires {name}={expected!r}, found {actual!r}."
+            )
+    n_minibatches = algorithm.get("n_minibatches")
+    if type(n_minibatches) is not int or n_minibatches != 1:
+        raise ValueError(
+            f"Token batching requires algorithm.n_minibatches=1, found {n_minibatches!r}."
+        )
+    use_valid_token_scale = algorithm.get("use_valid_token_scale", False)
+    if use_valid_token_scale is not False:
+        raise ValueError(
+            "Token batching requires algorithm.use_valid_token_scale=False, "
+            f"found {use_valid_token_scale!r}."
+        )
+    loss_scales = algorithm.get("loss_scales", [])
+    if loss_scales:
+        raise ValueError(
+            f"Token batching requires empty algorithm.loss_scales, found {loss_scales!r}."
+        )
+    max_steps = runner.get("max_steps", -1)
+    if type(max_steps) is not int or max_steps < 1:
+        raise ValueError(
+            f"Token batching requires an integer runner.max_steps >= 1, found {max_steps!r}."
+        )
+
+    keys = plan.teacher_keys
+    if not keys:
+        raise ValueError(
+            f"Token batching requires at least one Teacher key, found {keys!r}."
+        )
+    if type(actor_dp_size) is not int or actor_dp_size < 1:
+        raise ValueError(
+            f"Actor data-parallel size must be an integer >= 1, found {actor_dp_size!r}."
+        )
+    target = section.get("target_tokens")
+    if type(target) is not int or target < max(actor_dp_size, len(keys)):
+        raise ValueError(
+            "rollout_buffer.token_batch.target_tokens must be an integer at least as "
+            f"large as the actor data-parallel size ({actor_dp_size}) and the number "
+            f"of Teachers ({len(keys)}), found {target!r}."
+        )
+    raw_ratios = section.get("teacher_ratios")
+    weights = dict.fromkeys(keys, Fraction(1))
+    if raw_ratios is not None:
+        ratios = _teacher_mapping(raw_ratios, keys, "token_batch.teacher_ratios")
+        for key in keys:
+            ratio = ratios[key]
+            if (
+                isinstance(ratio, bool)
+                or not isinstance(ratio, (int, float))
+                or ratio <= 0
+                or (isinstance(ratio, float) and not math.isfinite(ratio))
+            ):
+                raise ValueError(
+                    f"token_batch.teacher_ratios[{key!r}] must be a finite positive number, found {ratio!r}."
+                )
+            weights[key] = (
+                Fraction(str(ratio)) if isinstance(ratio, float) else Fraction(ratio)
+            )
+    targets = _allocate_teacher_tokens(target, weights)
+
+    global_limit = buffer.get("max_inflight_groups")
+    if type(global_limit) is not int or global_limit < 1:
+        raise ValueError(
+            f"rollout_buffer.max_inflight_groups must be an integer >= 1, found {global_limit!r}."
+        )
+    inflight_limits = section.get("max_inflight_groups")
+    if inflight_limits is None:
+        inflight_limits = dict.fromkeys(keys, global_limit)
+    else:
+        inflight_limits = _teacher_mapping(
+            inflight_limits, keys, "token_batch.max_inflight_groups"
+        )
+    for key, limit in inflight_limits.items():
+        if type(limit) is not int or not 1 <= limit <= global_limit:
+            raise ValueError(
+                f"token_batch.max_inflight_groups[{key!r}] must be an integer in [1, {global_limit}], found {limit!r}."
+            )
+
+    threshold = algorithm.get("staleness_threshold")
+    if threshold is not None and (type(threshold) is not int or threshold < 0):
+        raise ValueError(
+            f"algorithm.staleness_threshold must be a nonnegative integer or None, found {threshold!r}."
+        )
+    depth = 2 if threshold is None else threshold + 1
+    default_capacity = {key: depth * count for key, count in targets.items()}
+    capacity = section.get("max_buffered_tokens")
+    if capacity is None:
+        capacity = default_capacity
+    elif type(capacity) is int:
+        capacity = dict.fromkeys(keys, capacity)
+    else:
+        capacity = _teacher_mapping(capacity, keys, "token_batch.max_buffered_tokens")
+    for key, limit in capacity.items():
+        if type(limit) is not int or limit < targets[key]:
+            raise ValueError(
+                f"token_batch.max_buffered_tokens[{key!r}] must be an integer >= {targets[key]}, found {limit!r}."
+            )
+        if threshold is not None and limit != default_capacity[key]:
+            raise ValueError(
+                f"token_batch.max_buffered_tokens[{key!r}] must equal "
+                f"(staleness_threshold + 1) * target_tokens_by_teacher[{key!r}] "
+                f"({default_capacity[key]}), found {limit!r}."
+            )
+
+    minimum = section.get("min_tokens_per_group_estimate", 256)
+    if type(minimum) is not int or minimum < 1:
+        raise ValueError(
+            f"token_batch.min_tokens_per_group_estimate must be an integer >= 1, found {minimum!r}."
+        )
+    initial = section.get("initial_tokens_per_group", 4096)
+    if type(initial) is not int or initial < minimum:
+        raise ValueError(
+            f"token_batch.initial_tokens_per_group must be an integer >= {minimum}, found {initial!r}."
+        )
+    rebalance_credit = section.get("rebalance_credit", False)
+    if type(rebalance_credit) is not bool:
+        raise ValueError(
+            f"token_batch.rebalance_credit must be a bool, found {rebalance_credit!r}."
+        )
+    parameters = {}
+    for name, default, upper in (
+        ("ema_alpha", 0.1, 1.0),
+        ("inflight_estimate_factor", 0.85, 1.0),
+        ("min_teacher_ratio_scale", 1.0, 1.0),
+        ("max_credit_ratio", 0.25, 0.5),
+    ):
+        value = section.get(name, default)
+        allow_zero = name == "max_credit_ratio"
+        if (
+            isinstance(value, bool)
+            or not isinstance(value, (int, float))
+            or not 0 <= value <= upper
+            or (value == 0 and not allow_zero)
+        ):
+            interval = f"{'[' if allow_zero else '('}0, {upper}]"
+            raise ValueError(
+                f"token_batch.{name} must be a finite number in {interval}, found {value!r}."
+            )
+        parameters[name] = float(value)
+    return TokenBatchConfig(
+        enabled=True,
+        target_tokens=target,
+        target_tokens_by_teacher=targets,
+        max_buffered_tokens_by_teacher=capacity,
+        max_inflight_groups=global_limit,
+        max_inflight_groups_by_teacher=inflight_limits,
+        initial_tokens_per_group=initial,
+        min_tokens_per_group_estimate=minimum,
+        rebalance_credit=rebalance_credit,
+        **parameters,
+    )
 
 
 def validate_pg_sampling(sampling: Mapping) -> None:

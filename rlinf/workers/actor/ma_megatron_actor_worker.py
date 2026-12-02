@@ -36,6 +36,7 @@ from rlinf.data.schema.actor_batch import (
 from rlinf.data.schema.reasoning_results import (
     DynamicRolloutResult,
     GroupDelivery,
+    RolloutBatchShard,
     RolloutResult,
 )
 from rlinf.hybrid_engines.megatron.utils import (
@@ -113,7 +114,7 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
 
     def _receive_rollout_result(
         self, channel: Channel
-    ) -> RolloutResult | DynamicRolloutResult:
+    ) -> RolloutResult | DynamicRolloutResult | RolloutBatchShard:
         """Fetch one rollout result, assembling delivered groups.
 
         Overrides DynamicMegatronBatchMixin._receive_rollout_result, which
@@ -534,13 +535,14 @@ class MAMegatronActor(DynamicMegatronBatchMixin, MegatronActor):
             "folding_scale": [],
             "loss_agg_func": self.cfg.algorithm.loss_agg_func,
             "enable_scale_of_group": False,
-            "actor_global_batch_size": (
+            "data_parallel_world_size": parallel_state.get_data_parallel_world_size(),
+        }
+        if self.loss_scale_fns:
+            scale_context["actor_global_batch_size"] = (
                 self.cfg.data.rollout_batch_size
                 * self.cfg.algorithm.get("group_size", 1)
                 / self.cfg.algorithm.n_minibatches
-            ),
-            "data_parallel_world_size": parallel_state.get_data_parallel_world_size(),
-        }
+            )
         for loss_scale_fn in self.loss_scale_fns:
             batch = loss_scale_fn(scale_context, batch)
         if self.distillation_plan.enabled:

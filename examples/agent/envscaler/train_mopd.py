@@ -14,6 +14,7 @@
 
 import json
 import random
+from itertools import cycle, islice
 
 import hydra
 import torch.multiprocessing as mp
@@ -21,6 +22,7 @@ from omegaconf import DictConfig
 from transformers import PreTrainedTokenizerBase
 
 from rlinf.agents.envscaler.agent_loop import EnvScalerAgentLoopWorker
+from rlinf.algorithms.distillation.config import is_token_batch_enabled
 from rlinf.data.datasets.reasoning.envscaler import EnvScalerDataset
 from rlinf.data.datasets.reasoning.math_prompt import format_dapo_math_prompt
 from rlinf.runners.agent_training import run_agent_training
@@ -29,46 +31,63 @@ from rlinf.workers.agent.agent_loop import AgentLoopOutput, MultiAgentLoopOutput
 
 
 class EnvScalerDAPODataset(EnvScalerDataset):
-    """Pair equal numbers of EnvScaler scenarios and DAPO questions per batch."""
+    """Provide EnvScaler scenarios and DAPO questions for multi-teacher training."""
 
     def __init__(self, cfg: DictConfig, tokenizer: PreTrainedTokenizerBase):
         self.math_path = cfg.data.math_data_path
         super().__init__(cfg.data.train_data_paths, cfg, tokenizer)
-        batch_size = cfg.data.rollout_batch_size
-        if (
-            cfg.data.shuffle
-            or batch_size < 2
-            or batch_size % 2
-            or cfg.runner.max_steps < 1
-        ):
-            raise ValueError(
-                "Expected sequential sampling, an even batch size and positive max_steps"
-            )
-        per_source = batch_size // 2
-        count = cfg.runner.max_steps * per_source
+        token_batch = is_token_batch_enabled(cfg)
+        if not token_batch:
+            batch_size = cfg.data.rollout_batch_size
+            tooluse_per_batch = cfg.data.get("tooluse_per_batch")
+            if tooluse_per_batch is None:
+                if batch_size < 2 or batch_size % 2:
+                    raise ValueError(
+                        "Expected an even rollout_batch_size >= 2 when "
+                        f"tooluse_per_batch is omitted, got {batch_size}"
+                    )
+                tooluse_per_batch = batch_size // 2
+            if not 0 < tooluse_per_batch < batch_size:
+                raise ValueError(
+                    f"Expected 0 < tooluse_per_batch < {batch_size}, got {tooluse_per_batch}"
+                )
+            if cfg.data.shuffle or cfg.runner.max_steps < 1:
+                raise ValueError(
+                    f"Expected shuffle=false and positive max_steps, got "
+                    f"shuffle={cfg.data.shuffle} and max_steps={cfg.runner.max_steps}"
+                )
+            math_per_batch = batch_size - tooluse_per_batch
+            math_count = cfg.runner.max_steps * math_per_batch
         tooluse = [row for row in self.data if row[self.route_field] == "tooluse"]
         math_by_prompt = {
             row[self.prompt_key]: row
             for row in self.data
             if row[self.route_field] == "math"
         }
+        if token_batch:
+            if not tooluse or not math_by_prompt:
+                raise ValueError(
+                    "Expected EnvScaler scenarios and distinct eligible DAPO questions, "
+                    f"got {len(tooluse)} and {len(math_by_prompt)}"
+                )
+            self.data = tooluse + list(math_by_prompt.values())
+            return
         if len(tooluse) != self.scenario_count:
             raise ValueError(
                 f"Prompt filtering retained {len(tooluse)} of {self.scenario_count} EnvScaler scenarios"
             )
-        if not tooluse or len(math_by_prompt) < count:
+        if not tooluse or len(math_by_prompt) < math_count:
             raise ValueError(
-                f"Expected EnvScaler scenarios and at least {count} distinct eligible DAPO questions, got {len(tooluse)} and {len(math_by_prompt)}"
+                f"Expected EnvScaler scenarios and at least {math_count} distinct eligible DAPO questions, got {len(tooluse)} and {len(math_by_prompt)}"
             )
         rng = random.Random(cfg.data.seed)
         rng.shuffle(tooluse)
-        math = rng.sample(list(math_by_prompt.values()), count)
+        math = rng.sample(list(math_by_prompt.values()), math_count)
+        scenarios = cycle(tooluse)
         self.data = []
-        for start in range(0, count, per_source):
-            batch = math[start : start + per_source]
-            batch.extend(
-                tooluse[i % len(tooluse)] for i in range(start, start + per_source)
-            )
+        for start in range(0, math_count, math_per_batch):
+            batch = math[start : start + math_per_batch]
+            batch.extend(islice(scenarios, tooluse_per_batch))
             rng.shuffle(batch)
             self.data.extend(batch)
 
@@ -147,7 +166,7 @@ class EnvScalerDAPOAgentLoopWorker(EnvScalerAgentLoopWorker):
 def create_mopd_datasets(
     cfg: DictConfig, tokenizer: PreTrainedTokenizerBase
 ) -> tuple[EnvScalerDAPODataset, None]:
-    """Build the fixed mixture for a pure distillation run."""
+    """Build the training dataset for a pure distillation run."""
     if cfg.distillation.distillation_loss.use_task_rewards:
         raise ValueError("EnvScaler/DAPO MOPD requires use_task_rewards=false")
     return EnvScalerDAPODataset(cfg, tokenizer), None

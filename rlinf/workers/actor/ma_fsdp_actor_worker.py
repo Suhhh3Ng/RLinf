@@ -18,6 +18,7 @@ import torch
 from omegaconf import DictConfig
 
 import rlinf.algorithms  # noqa: F401
+from rlinf.algorithms.distillation.config import is_token_batch_enabled
 from rlinf.algorithms.distillation.losses import (
     DistillationReductionContext,
     combine_distillation_and_task_loss,
@@ -40,6 +41,7 @@ from rlinf.data.schema.actor_batch import (
 )
 from rlinf.data.schema.reasoning_results import (
     DynamicRolloutResult,
+    RolloutBatchShard,
 )
 from rlinf.hybrid_engines.fsdp.utils import (
     pack_fsdp_input,
@@ -114,19 +116,26 @@ class MAFSDPActor(FSDPActor):
     def get_step_batch(
         self, channel: Channel
     ) -> tuple[DynamicActorBatch, list[DynamicRolloutResult]]:
-        """Receive this data-parallel rank's groups for one step, balance them
-        once, and keep real-length rows.
-
-        Unlike get_batch, which receives one rollout result, this receives
-        all of the step's groups and returns them as a list.
-        """
-        results = [channel.get() for _ in range(self._get_num_rollout_results_per_dp())]
+        """Receive this rank's step and merge its groups into real-length rows."""
+        token_batch = is_token_batch_enabled(self.cfg)
+        if token_batch:
+            shard = channel.get()
+            if not isinstance(shard, RolloutBatchShard):
+                raise TypeError(
+                    f"Expected RolloutBatchShard, got {type(shard).__name__}"
+                )
+            results = shard.results
+        else:
+            results = [
+                channel.get() for _ in range(self._get_num_rollout_results_per_dp())
+            ]
         if not channel.is_local:
+            source_dp = torch.distributed.get_rank()
             for result in results:
                 result.extra_fields_train["source_dp"] = [
-                    torch.distributed.get_rank()
+                    source_dp
                 ] * result.num_sequence
-            if self.enable_dp_load_balance:
+            if self.enable_dp_load_balance and not token_batch:
                 with self.worker_timer("group_dp_balance"):
                     results = balance_rollout_groups(
                         results, torch.distributed.group.WORLD
@@ -614,13 +623,14 @@ class MAFSDPActor(FSDPActor):
             "folding_scale": [],
             "loss_agg_func": self.cfg.algorithm.loss_agg_func,
             "enable_scale_of_group": False,
-            "actor_global_batch_size": (
+            "data_parallel_world_size": torch.distributed.get_world_size(),
+        }
+        if self.loss_scale_fns:
+            scale_context["actor_global_batch_size"] = (
                 self.cfg.data.rollout_batch_size
                 * self.cfg.algorithm.get("group_size", 1)
                 / self.cfg.algorithm.n_minibatches
-            ),
-            "data_parallel_world_size": torch.distributed.get_world_size(),
-        }
+            )
         for loss_scale_fn in self.loss_scale_fns:
             global_batch = loss_scale_fn(scale_context, global_batch)
         if self.distillation_plan.enabled:

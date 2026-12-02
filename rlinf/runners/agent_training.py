@@ -19,7 +19,7 @@ from torch.utils.data import Dataset
 from transformers import PreTrainedTokenizerBase
 
 from rlinf.algorithms.distillation.config import build_distillation_plan
-from rlinf.config import validate_cfg
+from rlinf.config import _agent_actor_dp_size, validate_cfg
 from rlinf.data.datasets.reasoning import create_reasoning_datasets
 from rlinf.models.tokenization.hf import hf_tokenizer
 from rlinf.runners.agent_runner import AgentRunner
@@ -128,9 +128,10 @@ def run_agent_training(
             )
 
             runner_cls = AsyncAgentRunner
+            actor_dp_size = _agent_actor_dp_size(cfg, component_placement)
             runner_kwargs = {
                 "rollout_buffer": RolloutBufferWorker.create_group(
-                    cfg, train_ds
+                    cfg, train_ds, actor_dp_size=actor_dp_size
                 ).launch(
                     cluster,
                     name="RolloutBuffer",

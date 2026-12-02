@@ -28,10 +28,17 @@ from omegaconf.dictconfig import DictConfig
 
 # Register built-in physical robots before parsing cluster hardware configs.
 import rlinf.robotics.robots  # noqa: F401
+from rlinf.algorithms.distillation.config import (
+    DistillationPlan,
+    build_token_batch_config,
+    is_token_batch_enabled,
+)
 from rlinf.envs import SupportedEnvType
 from rlinf.envs.layout import EnvLayout, EnvSpec
 from rlinf.scheduler.cluster import Cluster
+from rlinf.scheduler.placement import ComponentPlacement
 from rlinf.utils.fsdp_config import validate_fsdp_wrapper_config
+from rlinf.utils.logging import get_logger
 from rlinf.utils.placement import (
     HybridComponentPlacement,
     ModelParallelComponentPlacement,
@@ -2323,6 +2330,7 @@ def validate_reasoning_cfg(cfg: DictConfig) -> DictConfig:
     from rlinf.algorithms.distillation.config import build_distillation_plan
 
     plan = build_distillation_plan(cfg)
+    token_batch_enabled = is_token_batch_enabled(cfg)
     assert (
         not plan.need_old_logprobs
         or cfg.algorithm.recompute_logprobs
@@ -2338,20 +2346,22 @@ def validate_reasoning_cfg(cfg: DictConfig) -> DictConfig:
         cfg.algorithm.n_minibatches = cfg.algorithm.get("n_minibatches", 1)
         cfg.algorithm.max_num_gen_batches = cfg.algorithm.get("max_num_gen_batches", 1)
         cfg.actor.micro_batch_size = cfg.algorithm.training_batch_size_per_gpu
-        cfg.actor.global_batch_size = (
-            cfg.data.rollout_batch_size
-            * cfg.algorithm.group_size
-            // cfg.algorithm.n_minibatches
-        )
-        assert cfg.actor.micro_batch_size >= 1
-        assert cfg.actor.global_batch_size >= 1
-        if hasattr(cfg, "critic"):
-            cfg.critic.micro_batch_size = cfg.algorithm.training_batch_size_per_gpu
-            cfg.critic.global_batch_size = (
+        if not token_batch_enabled:
+            cfg.actor.global_batch_size = (
                 cfg.data.rollout_batch_size
                 * cfg.algorithm.group_size
                 // cfg.algorithm.n_minibatches
             )
+        assert cfg.actor.micro_batch_size >= 1
+        if not token_batch_enabled:
+            assert cfg.actor.global_batch_size >= 1
+            if hasattr(cfg, "critic"):
+                cfg.critic.micro_batch_size = cfg.algorithm.training_batch_size_per_gpu
+                cfg.critic.global_batch_size = (
+                    cfg.data.rollout_batch_size
+                    * cfg.algorithm.group_size
+                    // cfg.algorithm.n_minibatches
+                )
         assert cfg.runner.seq_length > cfg.data.max_prompt_length, (
             f"runner.seq_length ({cfg.runner.seq_length}) must be greater than data.max_prompt_length ({cfg.data.max_prompt_length})"
         )
@@ -2380,6 +2390,7 @@ def validate_searchr1_cfg(cfg: DictConfig) -> DictConfig:
     )
     if (
         plan.need_task_advantages
+        and not is_token_batch_enabled(cfg)
         and OmegaConf.select(cfg, "agentloop.is_dynamic_rollout_batch", default=False)
         and cfg.algorithm.adv_type != expected_adv_type
     ):
@@ -2548,15 +2559,24 @@ def _validate_sync_agent_batch(cfg, component_placement):
     _validate_agent_group_count(cfg, component_placement)
 
 
-def _validate_agent_group_count(cfg, component_placement):
-    """Each multi-agent actor DP rank reads an equal number of whole prompt groups."""
-    batch_size = cfg.data.get("rollout_batch_size")
-    if batch_size is None:
-        return
+def _agent_actor_dp_size(
+    cfg: DictConfig, component_placement: ComponentPlacement
+) -> int:
     # The multi-turn launchers place one actor process on each actor accelerator.
     actor_dp_size = len(component_placement.get_hardware_ranks("actor"))
     if cfg.actor.training_backend == "megatron":
         actor_dp_size //= model_parallel_size(cfg.actor.model)
+    return actor_dp_size
+
+
+def _validate_agent_group_count(
+    cfg: DictConfig, component_placement: ComponentPlacement
+) -> None:
+    """Each multi-agent actor DP rank reads an equal number of whole prompt groups."""
+    batch_size = cfg.data.get("rollout_batch_size")
+    if batch_size is None or is_token_batch_enabled(cfg):
+        return
+    actor_dp_size = _agent_actor_dp_size(cfg, component_placement)
     if actor_dp_size < 1 or batch_size % actor_dp_size:
         raise ValueError(
             f"data.rollout_batch_size ({batch_size}) must be divisible by the "
@@ -2564,8 +2584,13 @@ def _validate_agent_group_count(cfg, component_placement):
         )
 
 
-def _validate_async_agent_cfg(cfg, component_placement, plan):
+def _validate_async_agent_cfg(
+    cfg: DictConfig,
+    component_placement: ModelParallelComponentPlacement,
+    plan: DistillationPlan,
+) -> DictConfig:
     """Validate the continuous agent producer and its rollout-buffer limits."""
+    token_batch_enabled = is_token_batch_enabled(cfg)
     if plan.separate_async:
         if not OmegaConf.select(
             cfg, "agentloop.is_dynamic_rollout_batch"
@@ -2642,12 +2667,17 @@ def _validate_async_agent_cfg(cfg, component_placement, plan):
         max_running_requests = cfg.rollout.get("max_running_requests", None)
         if cfg.get("rollout_buffer", None) is None:
             cfg.rollout_buffer = {}
-        if cfg.rollout_buffer.get("max_dropped_groups_per_step", None) is None:
-            if rollout_batch_size is not None:
-                cfg.rollout_buffer.max_dropped_groups_per_step = 10 * rollout_batch_size
+        if (
+            not token_batch_enabled
+            and rollout_batch_size is not None
+            and cfg.rollout_buffer.get("max_dropped_groups_per_step") is None
+        ):
+            cfg.rollout_buffer.max_dropped_groups_per_step = 10 * rollout_batch_size
         if cfg.rollout_buffer.get("max_inflight_groups", None) is None:
-            if rollout_batch_size is not None and max_running_requests is not None:
-                group_size = cfg.algorithm.group_size
+            if max_running_requests is not None and (
+                token_batch_enabled or rollout_batch_size is not None
+            ):
+                group_size = 1 if token_batch_enabled else cfg.algorithm.group_size
                 num_instances = component_placement.rollout_num_model_instances
                 # In-flight groups' trajectories run at about 1.2x the
                 # engine capacity: the margin covers in-flight groups
@@ -2657,7 +2687,7 @@ def _validate_async_agent_cfg(cfg, component_placement, plan):
                     max_running_requests * num_instances * 1.2 / group_size
                 )
         threshold = cfg.algorithm.get("staleness_threshold")
-        if plan.separate_async and threshold is not None:
+        if not token_batch_enabled and plan.separate_async and threshold is not None:
             if type(threshold) is not int or threshold < 0:
                 raise ValueError(
                     "Async OPD requires a nonnegative integer algorithm.staleness_threshold"
@@ -2669,9 +2699,12 @@ def _validate_async_agent_cfg(cfg, component_placement, plan):
                 )
             if cfg.rollout_buffer.get("max_buffered_groups") is None:
                 cfg.rollout_buffer.max_buffered_groups = capacity
-        if cfg.rollout_buffer.get("max_buffered_groups", None) is None:
-            if rollout_batch_size is not None:
-                cfg.rollout_buffer.max_buffered_groups = 2 * rollout_batch_size
+        if (
+            not token_batch_enabled
+            and cfg.rollout_buffer.get("max_buffered_groups", None) is None
+            and rollout_batch_size is not None
+        ):
+            cfg.rollout_buffer.max_buffered_groups = 2 * rollout_batch_size
     if cfg.rollout_buffer.get("max_inflight_groups", None) is None:
         raise ValueError(
             "rollout_buffer.max_inflight_groups is not set and cannot "
@@ -2679,14 +2712,40 @@ def _validate_async_agent_cfg(cfg, component_placement, plan):
             "rollout.max_running_requests. Set rollout."
             "max_running_requests or rollout_buffer.max_inflight_groups."
         )
-    if cfg.rollout_buffer.max_inflight_groups < 1:
+    if token_batch_enabled:
+        actor_dp_size = _agent_actor_dp_size(cfg, component_placement)
+        token_batch = build_token_batch_config(cfg, plan, actor_dp_size)
+        if cfg.actor.training_backend == "megatron":
+            with open_dict(cfg.algorithm):
+                cfg.algorithm.setdefault("use_valid_token_scale", False)
+            # Megatron initializes its calculator and scheduler before the first shard.
+            with open_dict(cfg.actor):
+                cfg.actor.global_batch_size = cfg.actor.micro_batch_size * actor_dp_size
+                cfg.actor.megatron.global_batch_size = cfg.actor.global_batch_size
+        if cfg.rollout_buffer.get("max_dropped_groups_per_step") is None:
+            with open_dict(cfg.rollout_buffer):
+                cfg.rollout_buffer.max_dropped_groups_per_step = (
+                    10 * token_batch.max_inflight_groups
+                )
+        if max_actor_accept_staleness is not None:
+            for key, target in token_batch.target_tokens_by_teacher.items():
+                capacity = token_batch.max_buffered_tokens_by_teacher[key]
+                if max_actor_accept_staleness * target < capacity:
+                    get_logger().warning(
+                        f"agentloop.max_actor_accept_staleness ({max_actor_accept_staleness}) "
+                        f"is below Teacher {key!r}'s token buffer depth in steps "
+                        f"({capacity} buffered tokens / {target} target tokens). "
+                        "When training is the bottleneck, the oldest tokens may be dropped as stale."
+                    )
+    elif cfg.rollout_buffer.max_inflight_groups < 1:
         raise ValueError(
             f"rollout_buffer.max_inflight_groups must be >= 1, found "
             f"{cfg.rollout_buffer.max_inflight_groups}."
         )
-    rollout_batch_size = cfg.data.get("rollout_batch_size", None)
-    if rollout_batch_size is not None and (
-        cfg.rollout_buffer.max_buffered_groups < rollout_batch_size
+    if (
+        not token_batch_enabled
+        and rollout_batch_size is not None
+        and cfg.rollout_buffer.max_buffered_groups < rollout_batch_size
     ):
         raise ValueError(
             f"rollout_buffer.max_buffered_groups "
@@ -2700,7 +2759,8 @@ def _validate_async_agent_cfg(cfg, component_placement, plan):
             f"found {cfg.rollout_buffer.max_dropped_groups_per_step}."
         )
     if (
-        max_actor_accept_staleness is not None
+        not token_batch_enabled
+        and max_actor_accept_staleness is not None
         and rollout_batch_size is not None
         and max_actor_accept_staleness
         < math.ceil(cfg.rollout_buffer.max_buffered_groups / rollout_batch_size)
@@ -3109,6 +3169,16 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
     from rlinf.algorithms.distillation.config import validate_distillation_cfg
 
     distillation_plan = validate_distillation_cfg(cfg)
+    token_batch_enabled = is_token_batch_enabled(cfg)
+    if token_batch_enabled and (
+        not distillation_plan.separate_async or cfg.runner.task_type != "reasoning"
+    ):
+        raise ValueError(
+            "Token batching requires reasoning with separate_async distillation, "
+            f"found task_type={cfg.runner.task_type!r}, "
+            f"distillation.enabled={distillation_plan.enabled}, "
+            f"separate_async={distillation_plan.separate_async}."
+        )
     OmegaConf.set_struct(cfg, True)
 
     with open_dict(cfg):
@@ -3172,7 +3242,11 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
     elif cfg.runner.task_type == "offline":
         cfg = validate_offline_cfg(cfg)
 
-    if cfg.runner.task_type != "sft" and not cfg.runner.get("only_eval", False):
+    if (
+        not token_batch_enabled
+        and cfg.runner.task_type != "sft"
+        and not cfg.runner.get("only_eval", False)
+    ):
         if distillation_plan.need_task_advantages and adv_requires_group_baseline(
             cfg.algorithm.adv_type,
             cfg.algorithm.get("use_reinpp_baseline", False),
@@ -3206,15 +3280,16 @@ def validate_cfg(cfg: DictConfig) -> DictConfig:
             f"padded_vocab_size ({cfg.actor.model.padded_vocab_size}) must be divisible by tensor_model_parallel_size ({cfg.actor.model.tensor_model_parallel_size})"
         )
     elif cfg.actor.training_backend == "fsdp":
-        component_placement = HybridComponentPlacement(cfg, Cluster())
-        actor_world_size = component_placement.get_world_size("actor")
-        assert (
-            cfg.actor.global_batch_size
-            % (cfg.actor.micro_batch_size * actor_world_size)
-            == 0
-        ), (
-            f"actor.global_batch_size ({cfg.actor.global_batch_size}) must be divisible by (actor.micro_batch_size ({cfg.actor.micro_batch_size}) * actor_world_size ({actor_world_size}))"
-        )
+        if not token_batch_enabled:
+            component_placement = HybridComponentPlacement(cfg, Cluster())
+            actor_world_size = component_placement.get_world_size("actor")
+            assert (
+                cfg.actor.global_batch_size
+                % (cfg.actor.micro_batch_size * actor_world_size)
+                == 0
+            ), (
+                f"actor.global_batch_size ({cfg.actor.global_batch_size}) must be divisible by (actor.micro_batch_size ({cfg.actor.micro_batch_size}) * actor_world_size ({actor_world_size}))"
+            )
         cfg.actor = validate_fsdp_cfg(cfg.actor)
 
     if cfg.get("critic", None) is not None:

@@ -26,6 +26,7 @@ from rlinf.algorithms.distillation.config import (
     DistillationLossConfig,
     DistillationPlan,
     build_distillation_plan,
+    is_token_batch_enabled,
 )
 from rlinf.algorithms.distillation.losses import (
     DistillationReductionContext,
@@ -165,9 +166,13 @@ class FSDPActor(FSDPModelManager, Worker):
         self.reinpp_kl_beta = cfg.algorithm.get("reinpp_kl_beta", 0.0)
         self.combine_reference_model = cfg.actor.get("combine_reference_model", True)
 
-        self.total_batch_size_per_dp = (
-            cfg.data.rollout_batch_size * cfg.algorithm.group_size // self._world_size
-        )
+        self.total_batch_size_per_dp = None
+        if not is_token_batch_enabled(cfg):
+            self.total_batch_size_per_dp = (
+                cfg.data.rollout_batch_size
+                * cfg.algorithm.group_size
+                // self._world_size
+            )
 
         self._rollout_group_name = cfg.rollout.group_name
         self._component_placement = placement

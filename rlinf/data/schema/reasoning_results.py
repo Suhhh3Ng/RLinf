@@ -14,7 +14,7 @@
 
 """Reasoning rollout result structures and post-processing helpers."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Callable, Optional, Union
 from uuid import NAMESPACE_OID, uuid5
 
@@ -967,6 +967,30 @@ class GroupDelivery:
 
 
 @dataclass(kw_only=True)
+class StreamedTurnResult:
+    """One scored turn emitted before its episode completes."""
+
+    group_id: int
+    turn_index: int
+    result: "DynamicRolloutResult"
+
+
+@dataclass(kw_only=True)
+class GroupCompleted:
+    """End-of-episode marker releasing a streamed group's inflight slot."""
+
+    group_id: int
+    num_emitted_turns: int
+
+
+@dataclass(kw_only=True)
+class RolloutBatchShard:
+    """The rollout results assigned to one actor data-parallel rank."""
+
+    results: list["DynamicRolloutResult"]
+
+
+@dataclass(kw_only=True)
 class DynamicRolloutResult:
     """Grouped multi-turn rollouts with real-length token sequences.
 
@@ -1004,13 +1028,11 @@ class DynamicRolloutResult:
     version_end: Optional[list[int]] = None
 
     # Id of the query group this result belongs to, set by the agent loop
-    # from the issuing request's group_ids. Merged results span several
-    # groups and split results are rebuilt without it, so both carry None.
+    # from the issuing request's group_ids. Batch resizing can clear the ID.
     group_id: Optional[int] = None
 
     # Agent task name of the group this result belongs to, set by the agent
-    # loop from the issuing request's task_names; merges and splits leave
-    # it None for the same reason as group_id above.
+    # loop from the issuing request's task_names.
     task_name: Optional[str] = None
 
     # extra fields used in training for custom process
@@ -1020,6 +1042,274 @@ class DynamicRolloutResult:
     extra_fields_turn: Optional[dict] = None  # [num_sequence]
     extra_fields_traj: Optional[dict] = None  # [group_size]
     extra_fields_group: Optional[dict] = None  # [1]
+
+    def valid_token_counts(self) -> list[int]:
+        """Return the number of valid response positions for each sequence."""
+        if self.teacher_targets is None:
+            return list(self.response_lengths)
+        return [
+            int(target.valid_mask[prompt : prompt + response].sum().item())
+            for target, prompt, response in zip(
+                self.teacher_targets, self.prompt_lengths, self.response_lengths
+            )
+        ]
+
+    def total_valid_tokens(self) -> int:
+        """Return the total number of valid response tokens across sequences."""
+        return sum(self.valid_token_counts())
+
+    def teacher_key(self) -> str | None:
+        """Return the Teacher assigned to this group, if it has scores."""
+        return self.teacher_targets[0].teacher_key if self.teacher_targets else None
+
+    def _select_sequences(self, indices: slice | list[int]) -> "DynamicRolloutResult":
+        def select(rows):
+            if rows is None:
+                return None
+            if isinstance(indices, slice) or torch.is_tensor(rows):
+                return rows[indices]
+            return [rows[index] for index in indices]
+
+        idx_to_traj = select(self.idx_to_traj)
+        return replace(
+            self,
+            num_sequence=len(idx_to_traj),
+            idx_to_traj=idx_to_traj,
+            input_ids=select(self.input_ids),
+            prompt_lengths=select(self.prompt_lengths),
+            response_lengths=select(self.response_lengths),
+            is_end=select(self.is_end),
+            rollout_logprobs=select(self.rollout_logprobs),
+            recomputed_logprobs=select(self.recomputed_logprobs),
+            ref_logprobs=select(self.ref_logprobs),
+            rewards=select(self.rewards),
+            advantages=select(self.advantages),
+            values=select(self.values),
+            returns=select(self.returns),
+            version_start=select(self.version_start),
+            version_end=select(self.version_end),
+            teacher_targets=select(self.teacher_targets),
+            teacher_requests=select(self.teacher_requests),
+            extra_fields_train={
+                key: select(rows) for key, rows in self.extra_fields_train.items()
+            },
+            extra_fields_turn={
+                key: select(rows) for key, rows in self.extra_fields_turn.items()
+            }
+            if self.extra_fields_turn is not None
+            else None,
+        )
+
+    def split_by_valid_tokens(
+        self, token_budget: int
+    ) -> tuple["DynamicRolloutResult", Optional["DynamicRolloutResult"]]:
+        """Take a valid-token prefix and retain its context in the remainder.
+
+        Args:
+            token_budget: Maximum valid response tokens to take, in sequence order.
+
+        Returns:
+            A head and a tail, or the original result and None if it fits.
+
+        Raises:
+            ValueError: The result has multiple trajectories or the budget is invalid.
+        """
+        if self.group_size != 1:
+            raise ValueError(
+                f"Token splitting requires group_size=1, found {self.group_size}."
+            )
+        if type(token_budget) is not int or token_budget <= 0:
+            raise ValueError(
+                f"Expected a positive integer token_budget, found {token_budget!r}."
+            )
+        counts = self.valid_token_counts()
+        total = sum(counts)
+        if token_budget >= total:
+            return self, None
+
+        remaining = token_budget
+        for index, count in enumerate(counts):
+            if count > remaining:
+                break
+            remaining -= count
+        tail = self._select_sequences(slice(index, None))
+        if remaining == 0:
+            head = self._select_sequences(slice(0, index))
+        else:
+            head = self._select_sequences(slice(0, index + 1))
+            prompt = self.prompt_lengths[index]
+            response = self.response_lengths[index]
+            split_offset = remaining
+            if self.teacher_targets is not None:
+                target = self.teacher_targets[index]
+                valid_positions = target.valid_mask[prompt : prompt + response].nonzero(
+                    as_tuple=True
+                )[0]
+                split_offset = int(valid_positions[remaining - 1]) + 1
+            end = prompt + split_offset
+            head.input_ids[-1] = self.input_ids[index][:end]
+            head.response_lengths[-1] = split_offset
+            head.is_end[-1] = False
+            tail.prompt_lengths[0] = end
+            tail.response_lengths[0] = response - split_offset
+            if self.rollout_logprobs is not None:
+                row = self.rollout_logprobs[index]
+                head.rollout_logprobs[-1] = row[:split_offset]
+                tail.rollout_logprobs[0] = row[split_offset:]
+            for rows in (
+                head.recomputed_logprobs,
+                head.ref_logprobs,
+                head.advantages,
+                head.values,
+                head.returns,
+            ):
+                if rows is not None:
+                    rows[-1] = rows[-1][:end]
+            if self.teacher_targets is not None:
+                head.teacher_targets[-1] = target.slice_head(end)
+                tail.teacher_targets[0] = target.mask_prefix(end)
+            if self.teacher_requests is not None:
+                request = self.teacher_requests[index]
+                selected = request.selected_token_ids
+                head.teacher_requests[-1] = replace(
+                    request,
+                    request_id=f"{request.request_id}/head-{end}",
+                    input_ids=request.input_ids[:end],
+                    response_mask=request.response_mask[:end],
+                    selected_token_ids=selected[:end] if selected is not None else None,
+                )
+                tail.teacher_requests[0] = replace(
+                    request,
+                    request_id=f"{request.request_id}/tail-{end}",
+                    response_mask=(False,) * end + request.response_mask[end:],
+                )
+
+        head_count = head.total_valid_tokens()
+        tail_count = tail.total_valid_tokens()
+        assert (head_count, tail_count) == (token_budget, total - token_budget), (
+            f"Expected {token_budget} head and {total - token_budget} tail valid tokens, "
+            f"found {head_count} and {tail_count}."
+        )
+        return head, tail
+
+    @staticmethod
+    def coalesce_by_group(
+        results: list["DynamicRolloutResult"],
+    ) -> list["DynamicRolloutResult"]:
+        """Merge fragments of each single-trajectory group in prompt-length order.
+
+        Args:
+            results: Rollout fragments in release order.
+
+        Returns:
+            One result per eligible group, in first-seen order, plus standalone results.
+        """
+        by_group: dict[int, list[DynamicRolloutResult]] = {}
+        buckets: list[list[DynamicRolloutResult]] = []
+        for result in results:
+            bucket = []
+            if result.group_id is not None and result.group_size == 1:
+                bucket = by_group.setdefault(result.group_id, bucket)
+            if not bucket:
+                buckets.append(bucket)
+            bucket.append(result)
+
+        coalesced = []
+        for bucket in buckets:
+            if len(bucket) == 1:
+                coalesced.append(bucket[0])
+                continue
+            nonempty = [result for result in bucket if result.num_sequence]
+            for name in (
+                "rollout_logprobs",
+                "recomputed_logprobs",
+                "ref_logprobs",
+                "advantages",
+                "values",
+                "returns",
+                "rewards",
+            ):
+                present = [getattr(result, name) is not None for result in nonempty]
+                if any(present) and not all(present):
+                    raise ValueError(
+                        f"Expected {name} on every sequence or none in group "
+                        f"{bucket[0].group_id}, found fields on {sum(present)} of {len(present)} fragments."
+                    )
+            # Merging reward lists appends in place to the first list.
+            tensor_rewards = any(torch.is_tensor(result.rewards) for result in nonempty)
+            merged = DynamicRolloutResult.merge_result_list(
+                [
+                    replace(
+                        result,
+                        rewards=torch.as_tensor(result.rewards, dtype=torch.float32)
+                        if tensor_rewards
+                        else list(result.rewards),
+                    )
+                    if isinstance(result.rewards, list)
+                    else result
+                    for result in bucket
+                ]
+            )
+            turns = [result.extra_fields_turn for result in nonempty]
+            ordered_fragments = sorted(
+                bucket, key=lambda result: max(result.prompt_lengths, default=-1)
+            )
+            traj_fields = [
+                result.extra_fields_traj
+                for result in ordered_fragments
+                if result.extra_fields_traj is not None
+            ]
+            group_fields = [
+                result.extra_fields_group
+                for result in ordered_fragments
+                if result.extra_fields_group is not None
+            ]
+            merged = replace(
+                merged,
+                group_id=bucket[0].group_id,
+                task_name=next(
+                    (
+                        result.task_name
+                        for result in bucket
+                        if result.task_name is not None
+                    ),
+                    None,
+                ),
+                idx_to_traj=[0] * merged.num_sequence,
+                extra_fields_turn={
+                    key: [
+                        row
+                        for result in nonempty
+                        for row in (result.extra_fields_turn or {}).get(
+                            key, [None] * result.num_sequence
+                        )
+                    ]
+                    for key in dict.fromkeys(
+                        key for fields in turns if fields is not None for key in fields
+                    )
+                }
+                if any(fields is not None for fields in turns)
+                else None,
+                extra_fields_traj={
+                    key: value
+                    for fields in traj_fields
+                    for key, value in fields.items()
+                }
+                if traj_fields
+                else None,
+                extra_fields_group={
+                    key: value
+                    for fields in group_fields
+                    for key, value in fields.items()
+                }
+                if group_fields
+                else None,
+            )
+            order = sorted(
+                range(merged.num_sequence), key=merged.prompt_lengths.__getitem__
+            )
+            coalesced.append(merged._select_sequences(order))
+        return coalesced
 
     def group_metadata(self) -> GroupMetadata:
         """Summarize this group for routing and filtering decisions.

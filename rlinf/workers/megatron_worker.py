@@ -31,6 +31,7 @@ from rlinf.algorithms.distillation.config import (
     DistillationLossConfig,
     DistillationPlan,
     build_distillation_plan,
+    is_token_batch_enabled,
 )
 from rlinf.algorithms.registry import (
     calculate_adv_and_returns,
@@ -40,6 +41,7 @@ from rlinf.data.schema.reasoning_requests import get_batch_size, get_seq_length
 from rlinf.data.schema.reasoning_results import (
     BatchResizingIterator,
     DynamicRolloutResult,
+    RolloutBatchShard,
     RolloutResult,
 )
 from rlinf.hybrid_engines.megatron.megatron_model_manager import (
@@ -182,16 +184,17 @@ class MegatronWorker(MegatronModelManager, Worker):
             and parallel_state.get_context_parallel_rank() == 0
             and parallel_state.get_pipeline_model_parallel_rank() == 0
         )
-        assert (
-            self.cfg.data.rollout_batch_size * self.cfg.algorithm.group_size
-        ) % parallel_state.get_data_parallel_world_size() == 0, (
-            f"rollout_batch_size * group_size must be divisible by {role} data parallel size."
-        )
-        self.total_batch_size_per_dp = (
-            self.cfg.data.rollout_batch_size
-            * self.cfg.algorithm.group_size
-            // parallel_state.get_data_parallel_world_size()
-        )
+        self.total_batch_size_per_dp = None
+        if not is_token_batch_enabled(self.cfg):
+            batch_size = (
+                self.cfg.data.rollout_batch_size * self.cfg.algorithm.group_size
+            )
+            dp_size = parallel_state.get_data_parallel_world_size()
+            assert batch_size % dp_size == 0, (
+                f"Expected rollout_batch_size * group_size ({batch_size}) to be "
+                f"divisible by {role} data parallel size ({dp_size})."
+            )
+            self.total_batch_size_per_dp = batch_size // dp_size
         self.do_down_sampling = (
             self.cfg.algorithm.get("down_sampling", False)
             and self.cfg.algorithm.down_sampling.do_down_sampling
@@ -661,11 +664,15 @@ class MegatronWorker(MegatronModelManager, Worker):
             train_metrics = self.run_forward_backward_iterator(batch)
         else:
             train_metrics = self.run_forward_backward(batch, forward_only=False)
-        increment = (
-            self.total_batch_size_per_dp
-            * parallel_state.get_data_parallel_world_size()
-            // self.cfg.algorithm.n_minibatches
-        )
+        if self.total_batch_size_per_dp is None:
+            # The iteration-based scheduler uses the global size from initialization.
+            increment = self.role_cfg.global_batch_size
+        else:
+            increment = (
+                self.total_batch_size_per_dp
+                * parallel_state.get_data_parallel_world_size()
+                // self.cfg.algorithm.n_minibatches
+            )
         success, grad_norm, num_zeros_in_grad, lr = self.optimizer_step(increment)
 
         # Training metrics
@@ -1026,7 +1033,8 @@ class MegatronWorker(MegatronModelManager, Worker):
         return None
 
     def calc_num_microbatches(self):
-        if not self.is_running:
+        # Token batches configure the schedule after padding the received rows.
+        if not self.is_running or is_token_batch_enabled(self.cfg):
             return
         configure_batch_sizes(
             rank=torch.distributed.get_rank(),
@@ -1476,7 +1484,7 @@ class DynamicMegatronBatchMixin:
 
     def _receive_rollout_result(
         self, channel: Channel
-    ) -> RolloutResult | DynamicRolloutResult:
+    ) -> RolloutResult | DynamicRolloutResult | RolloutBatchShard:
         """Fetch one rollout result from ``channel``.
 
         A subclass may override this to transform the result on the
@@ -1487,29 +1495,34 @@ class DynamicMegatronBatchMixin:
     def get_step_batch(
         self, channel: Channel
     ) -> tuple[DynamicActorBatch, list[DynamicRolloutResult]]:
-        """Receive this data-parallel rank's groups for one step, balance them
-        once, and broadcast them to model-parallel peers.
-
-        Unlike get_batch, which receives one rollout result, this receives
-        all of the step's groups and returns them as a list.
-        """
-        count = (
-            self.cfg.data.rollout_batch_size
-            // parallel_state.get_data_parallel_world_size()
-        )
+        """Receive this rank's step and share its groups with model-parallel peers."""
+        token_batch = is_token_batch_enabled(self.cfg)
         results = None
         if channel.is_local or self.is_data_io_rank:
-            results = [self._receive_rollout_result(channel) for _ in range(count)]
+            if token_batch:
+                shard = self._receive_rollout_result(channel)
+                if not isinstance(shard, RolloutBatchShard):
+                    raise TypeError(
+                        f"Expected RolloutBatchShard, got {type(shard).__name__}"
+                    )
+                results = shard.results
+            else:
+                count = (
+                    self.cfg.data.rollout_batch_size
+                    // parallel_state.get_data_parallel_world_size()
+                )
+                results = [self._receive_rollout_result(channel) for _ in range(count)]
             if not channel.is_local:
+                source_dp = parallel_state.get_data_parallel_rank()
                 for result in results:
                     result.extra_fields_train["source_dp"] = [
-                        parallel_state.get_data_parallel_rank()
+                        source_dp
                     ] * result.num_sequence
-            if not channel.is_local and self.enable_dp_load_balance:
-                with self.worker_timer("ragged_dp_balance"):
-                    results = balance_rollout_groups(
-                        results, parallel_state.get_data_parallel_group()
-                    )
+                if self.enable_dp_load_balance and not token_batch:
+                    with self.worker_timer("ragged_dp_balance"):
+                        results = balance_rollout_groups(
+                            results, parallel_state.get_data_parallel_group()
+                        )
         if not channel.is_local:
             with self.worker_timer("ragged_model_broadcast"):
                 results = self.broadcast(

@@ -284,7 +284,16 @@ class ReasoningRunner:
         )
         logging.info(f"Setting global step to {self.global_steps}")
 
-        # load data
+        self._load_dataloader_checkpoint()
+
+        actor_checkpoint_path = os.path.join(self.cfg.runner.resume_dir, "actor")
+        self.actor.load_checkpoint(actor_checkpoint_path).wait()
+
+        if self.critic is not None:
+            critic_checkpoint_path = os.path.join(self.cfg.runner.resume_dir, "critic")
+            self.critic.load_checkpoint(critic_checkpoint_path).wait()
+
+    def _load_dataloader_checkpoint(self) -> None:
         dataloader_local_path = os.path.join(self.cfg.runner.resume_dir, "data/data.pt")
         if os.path.exists(dataloader_local_path):
             dataloader_state_dict = torch.load(
@@ -308,13 +317,6 @@ class ReasoningRunner:
             logging.warning(
                 f"Warning: No dataloader state found at {dataloader_local_path}, will start from scratch"
             )
-
-        actor_checkpoint_path = os.path.join(self.cfg.runner.resume_dir, "actor")
-        self.actor.load_checkpoint(actor_checkpoint_path).wait()
-
-        if self.critic is not None:
-            critic_checkpoint_path = os.path.join(self.cfg.runner.resume_dir, "critic")
-            self.critic.load_checkpoint(critic_checkpoint_path).wait()
 
     def init_workers(self):
         if self.cfg.runner.resume_dir == "auto":
